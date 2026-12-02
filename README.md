@@ -36,6 +36,7 @@ OptimizerController#create
 | `max_time_per_trip` | Horizonte de conducción por camión. Por defecto 480 min — hoy la app **no lo envía** |
 | `job_id` | Id de la `OptimizerRequest`, para publicar el progreso en Redis |
 | `locations[].retiro` | **Nuevo (17-11-2026).** Lo que el camión va a BUSCAR al local: `{"kg", "palets", "minutos", "lineas"}`. Ver «Retiros» |
+| `locations[].varios_camiones` | **Nuevo (02-12-2026).** `true`: su carga se puede repartir en dos camiones. Sin la clave, va entera en uno. Ver «Un local en dos camiones» |
 
 ## Contrato de salida
 
@@ -158,6 +159,55 @@ Metropolitana», «Quinta Región» o `null`.
 **Despliegue.** Este servicio va ANTES que la app que manda la prioridad: uno
 viejo ignora `vehicle_zona_prioridad` y repartiría sin respetarla.
 
+## Un local en dos camiones (02-12-2026)
+
+Pedido del usuario: «Un local puede ser repartido por dos camiones. En ese caso
+hay que indicar cual local se puede repartir por uno o mas camiones». Se marca en
+la ficha del local (`bd_teruel`: `locations.varios_camiones`, «Puede recibir más
+de un camión»). Partieron marcados Aramark, Nicolas Palma, Walmart CD, Tottus CD
+y Jumbo Quillota Ariztia: los que ya habían recibido dos camiones.
+
+**Entrada.** `locations[].varios_camiones` (`true`/`false`; sin la clave, `false`).
+
+**Reglas** (decisiones del usuario):
+
+- **Sin marcar, entero en un camión.** Antes, un local más grande que el camión
+  más grande se partía solo, por kilos y sin avisar. Ahora, si no cabe en
+  ningún camión elegido (kilos o palets), es `NO_CABE_EN_UN_CAMION` antes de
+  calcular, y la sugerencia es marcarlo en su ficha.
+- **Marcado, en dos camiones si arma mejores rutas**, aunque quepa en uno. El
+  local entra al modelo en partes (`_cuantas_partes`): una por palet (un medio
+  palet ocupa un lugar), dos mitades si no trae palets, a lo más
+  `MAXIMO_DE_PARTES` (32). Las cajas se reparten enteras y parejas
+  (`_repartir_en_partes`); la carga extra (`"extra"`) va entera en la primera.
+- **A lo más dos camiones** (`MAXIMO_CAMIONES_POR_LOCAL`): cada parte va en el
+  vehículo de la primera o en el de la última. Si no cabe ni en los dos camiones
+  más grandes, es `NO_CABE_EN_DOS_CAMIONES` antes de calcular.
+- **Una parada, una descarga.** Dos partes seguidas en el mismo camión son una
+  parada y pagan una sola descarga (`is_shared_warehouse_pair`); en el otro
+  camión, la parte paga su descarga completa.
+- **Su grupo ocupa dos camiones.** Cada camión hace un viaje y Walmart y
+  Cencosud van solos: un local que no cabe en el camión más grande necesita dos
+  camiones de su grupo. Tottus CD en dos más Walmart CD son tres camiones; con
+  dos elegidos es `GRUPOS_EXCEDEN_CAMIONES` antes de calcular (antes terminaba
+  en «no encaja junto con el resto de las paradas»).
+- **Con frío, sólo los refrigerados.** Un local que exige frío se compara con
+  los refrigerados elegidos («el refrigerado más grande», «el único refrigerado
+  elegido»), y si va en dos, su grupo ocupa dos refrigerados
+  (`REFRIGERADOS_INSUFICIENTES_POR_GRUPO`). Cuatro de los cinco marcados de
+  partida exigen frío (todos menos Nicolas Palma).
+
+**Salida.** Las partes del mismo local en un camión vuelven juntas como UNA
+entrega, con `partes` (cuántas eran) y la suma de productos, cajas, kilos y
+palets. Si el local quedó en dos camiones, cada una de sus dos entregas trae
+`reparto`: `{"camiones": 2, "vehiculos", "otros_vehiculos", "kg_total",
+"palets_total"}` (la app dice «En 2 camiones · Este camión lleva 966 de 1.932 kg
+· 5 de 10 palets»). `meta.varios_camiones` = `{"marcados", "en_dos_camiones"}`
+y el evento `LOCALES_EN_DOS_CAMIONES` del log los nombra.
+
+**Despliegue.** Este servicio va ANTES que la app: uno viejo ignora
+`varios_camiones` y seguiría partiendo por kilos sin avisar.
+
 ## Cómo se explica un fallo
 
 Tres capas, de la más barata a la más cara:
@@ -191,7 +241,9 @@ no "es imposible": son problemas distintos con soluciones opuestas.
 `TIEMPO_DE_CALCULO_INSUFICIENTE` · `VENTANAS_HORARIAS` · `TIEMPOS_DE_ESPERA` ·
 `HORIZONTE_CONDUCCION` · `MAXIMO_DE_PARADAS` · `PALETS` · `CAPACIDAD_KG` ·
 `REFRIGERACION` · `GRUPOS_EXCLUSIVOS` · `SIN_SOLUCION` · `ERROR_INTERNO` ·
-`RETIRO_MAS_GRANDE_QUE_EL_CAMION` · `RETIRO_INVALIDO`
+`RETIRO_MAS_GRANDE_QUE_EL_CAMION` · `RETIRO_INVALIDO` ·
+`NO_CABE_EN_UN_CAMION` · `NO_CABE_EN_DOS_CAMIONES` · `MAXIMO_DOS_CAMIONES_POR_LOCAL`
+(el diagnóstico: soltar «a lo más dos camiones» haría aparecer una ruta)
 
 Avisos (la ruta sale igual): `RETIROS_EXCEDEN_LA_FLOTA` (los retiros juntos
 pasan de la flota: alguno va a quedar fuera) y `RETIRO_SIN_PLANIFICAR`.
@@ -237,6 +289,14 @@ camión con prioridad no sale de su zona y la toma primero (sin la multa, el
 local de su zona se lo llevaría el otro); si no le alcanza, el otro ayuda; la
 Región Metropolitana con sus zonas; un local al que ningún camión puede ir; la
 carga de una zona que no cabe; y un retiro fuera de la zona de todos.
+
+`tests/test_varios_camiones.py` (10 pruebas): en cuántas partes va un local y
+las cajas enteras y parejas (la carga extra entera en la primera); sin marcar,
+entero en un camión, y si no cabe se avisa (también por kilos, que antes se
+partía solo); marcado y cabe en uno, una sola entrega y una sola parada;
+marcado y no cabe en uno, dos camiones con las cajas enteras y el `reparto`;
+a lo más dos camiones; Tottus en dos camiones más Walmart CD necesitan tres; y
+con frío cuentan sólo los refrigerados.
 
 ## Puntos críticos y plan de mejora
 

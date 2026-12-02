@@ -374,6 +374,171 @@ def _resumen_de_prioridades(prioridades):
     return "Camiones elegidos: " + ", ".join(partes) + "."
 
 
+# ── Locales que pueden recibir más de un camión (pedido del usuario, 02-12-2026) ──
+# «Un local puede ser repartido por dos camiones. En ese caso hay que indicar
+# cuál local se puede repartir por uno o más camiones». Cada local trae
+# `varios_camiones` (en bd_teruel, locations.varios_camiones). Decisiones del
+# usuario:
+#   · marcado, su carga se puede repartir en DOS camiones a lo más, aunque
+#     quepa en uno, cuando eso arma mejores rutas. Va en partes (una por palet;
+#     con un palet, entera; sin palets, en dos mitades), con las cajas enteras,
+#     y cada parte puede ir en cualquier camión siempre que todas vayan en el
+#     camión de la primera o en el de la última (a lo más dos camiones);
+#   · sin marcar, va entera en un camión: si no cabe en ninguno de los
+#     elegidos (kilos o palets), se avisa antes de calcular
+#     (NO_CABE_EN_UN_CAMION). Hasta el 02-12 se partía sola, sin avisar, cuando
+#     pasaba de los kilos del camión más grande.
+# Las partes de un local que van en el mismo camión son UNA parada: la
+# descarga se cuenta una vez (is_shared_warehouse_pair) y la respuesta las
+# junta en una entrega (_juntar_partes_del_local). Cada camión que pasa espera
+# en el local lo de siempre: un segundo camión es una parada más, así que el
+# solver sólo reparte cuando le conviene.
+MAXIMO_CAMIONES_POR_LOCAL = 2
+MAXIMO_DE_PARTES = 32
+# La carga extra de un local (bd_teruel, Optimizador::CargasExtraDeLaSolicitud::CLAVE)
+# viaja como una demanda más con esta clave: es una sola cosa, así que va
+# entera en la primera parte, nunca partida entre dos camiones.
+CLAVE_CARGA_EXTRA = "extra"
+
+
+def _varios_camiones(loc):
+    return _leer_bool(loc.get("varios_camiones"), por_defecto=False)
+
+
+def _numero(valor):
+    """Un número del JSON (o texto con coma); 0 si no se entiende."""
+    try:
+        return float(str(valor).replace(",", ".")) if valor not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _cuantas_partes(palets, kg, kg_del_camion_mas_grande):
+    """En cuántas partes va la carga de un local que puede recibir dos camiones:
+    una por palet (hasta MAXIMO_DE_PARTES); con un solo palet, entera, salvo
+    que pase de los kilos del camión más grande; sin palets, en dos mitades."""
+    enteros = math.ceil(round(palets, 6)) if palets > 0 else 0
+    if enteros >= 2:
+        return min(enteros, MAXIMO_DE_PARTES)
+    if enteros == 1:
+        return 2 if kg > kg_del_camion_mas_grande else 1
+    return 2
+
+
+def _repartir_en_partes(demanda, pesos, partes):
+    """La demanda de un local ({producto: kg}) en `partes` partes parejas, con
+    las cajas enteras (kg ÷ el peso de la caja); lo que no se puede contar en
+    cajas, en kilos iguales. El sobrante de cada producto cae en partes
+    distintas para que queden parejas."""
+    resultado = [dict() for _ in range(partes)]
+    for k, pid in enumerate(sorted(demanda, key=str)):
+        kg = _numero(demanda[pid])
+        if kg <= 0:
+            continue
+        if str(pid) == CLAVE_CARGA_EXTRA:
+            resultado[0][pid] = kg       # la carga extra no se parte
+            continue
+        peso = _numero(pesos.get(str(pid), pesos.get(pid)))
+        cajas = round(kg / peso) if peso > 0 else 0
+        if cajas > 0 and abs(cajas * peso - kg) <= max(0.01, kg * 1e-6):
+            base, sobrante = divmod(cajas, partes)
+            for i in range(partes):
+                c = base + (1 if (i - k) % partes < sobrante else 0)
+                if c:
+                    resultado[i][pid] = round(c * peso, 6)
+        else:
+            for i in range(partes):
+                resultado[i][pid] = kg / partes
+    return resultado
+
+
+def _sumar_entrega(a, b):
+    """Suma a la entrega `a` la parte siguiente `b` del mismo local."""
+    a["partes"] = a.get("partes", 1) + 1
+    productos = dict(a.get("products") or {})
+    for pid, kg in (b.get("products") or {}).items():
+        productos[pid] = round(_numero(productos.get(pid)) + _numero(kg), 6)
+    a["products"] = productos
+    detalle = {str(x.get("product_id")): x for x in (a.get("products_detail") or [])}
+    for x in b.get("products_detail") or []:
+        clave = str(x.get("product_id"))
+        y = detalle.get(clave)
+        if y is None:
+            detalle[clave] = dict(x)
+            continue
+        y["kg"] = round(_numero(y.get("kg")) + _numero(x.get("kg")), 2)
+        y["subtotal"] = round(_numero(y.get("subtotal")) + _numero(x.get("subtotal")), 2)
+        if y.get("units") is not None or x.get("units") is not None:
+            y["units"] = round(_numero(y.get("units")) + _numero(x.get("units")), 2)
+    a["products_detail"] = list(detalle.values())
+    ta, tb = a.get("totals") or {}, b.get("totals") or {}
+    ta["kg"] = round(_numero(ta.get("kg")) + _numero(tb.get("kg")), 2)
+    if ta.get("units") is not None or tb.get("units") is not None:
+        ta["units"] = round(_numero(ta.get("units")) + _numero(tb.get("units")), 2)
+    # Los palets se vuelven a sumar sin redondear en _juntar_partes_del_local.
+    ta["palets"] = round(_numero(ta.get("palets")) + _numero(tb.get("palets")), 2)
+    # Llega con la primera parte y sale con la última; la descarga es la suma
+    # (la de la primera: las siguientes no vuelven a esperar).
+    ma, mb = a.get("timing") or {}, b.get("timing") or {}
+    for k in ("etd_clock", "departure_minutes_from_departure"):
+        ma[k] = mb.get(k, ma.get(k))
+    ma["wait_minutes"] = int(_numero(ma.get("wait_minutes")) + _numero(mb.get("wait_minutes")))
+    if b.get("cumul") is not None:
+        a["cumul"] = b["cumul"]
+
+
+def _juntar_partes_del_local(entregas, local_de_la_parte, palets_del_nodo=None):
+    """Las partes SEGUIDAS de un mismo local en un viaje son una sola entrega
+    (02-12-2026). `local_de_la_parte`: {nodo: local} de los nodos que son una
+    parte de un local que puede recibir dos camiones; `palets_del_nodo`: los
+    palets de cada nodo sin redondear (la suma de las partes redondeadas no da
+    los palets del local: 3 × 0,83 = 2,49)."""
+    juntas = []
+    for d in entregas:
+        local = local_de_la_parte.get(d.get("node_index")) if d.get("tipo") == "entrega" else None
+        previa = juntas[-1] if juntas else None
+        if local is not None and previa is not None and previa.get("_local_de_la_parte") == local:
+            _sumar_entrega(previa, d)
+            previa["_nodos"].append(d.get("node_index"))
+            continue
+        if local is not None:
+            d["_local_de_la_parte"] = local
+            d["_nodos"] = [d.get("node_index")]
+            d["partes"] = 1
+        juntas.append(d)
+    for d in juntas:
+        d.pop("_local_de_la_parte", None)
+        nodos = d.pop("_nodos", None)
+        if nodos and palets_del_nodo is not None and d.get("totals") is not None:
+            d["totals"]["palets"] = round(sum(palets_del_nodo[n] for n in nodos), 2)
+    return juntas
+
+
+def _marcar_repartos(asignaciones):
+    """A cada entrega de un local que quedó en dos camiones le dice con cuántos
+    camiones va y lo que lleva el local entre todos («reparto»)."""
+    por_local = {}
+    for asignacion in asignaciones:
+        for viaje in asignacion.get("trips") or []:
+            for d in viaje.get("deliveries") or []:
+                if d.get("tipo") == "entrega" and d.get("partes"):
+                    por_local.setdefault(str(d.get("location_id")), []).append((asignacion.get("vehicle"), d))
+    repartidos = []
+    for local, lista in por_local.items():
+        camiones = sorted({v for v, _ in lista}, key=lambda v: (v is None, v))
+        if len(camiones) < 2:
+            continue
+        kg = round(sum(_numero((d.get("totals") or {}).get("kg")) for _, d in lista), 2)
+        palets = round(sum(_numero((d.get("totals") or {}).get("palets")) for _, d in lista), 2)
+        for v, d in lista:
+            d["reparto"] = {"camiones": len(camiones), "vehiculos": camiones, "kg_total": kg, "palets_total": palets,
+                            "otros_vehiculos": [x for x in camiones if x != v]}
+        repartidos.append({"location_id": lista[0][1].get("location_id"),
+                           "identificador": lista[0][1].get("identificador"),
+                           "camiones": len(camiones), "vehiculos": camiones, "kg_total": kg, "palets_total": palets})
+    return repartidos
+
+
 def _leer_bool(valor, por_defecto):
     """true/false del JSON, o «1»/«0» y «true»/«false» como texto."""
     if valor is None:
@@ -643,6 +808,74 @@ def revisar_factibilidad(ctx, diag):
             datos={"demanda_kg": demanda_total, "capacidad_kg": capacidad_total, "faltan_kg": faltan},
         ))
 
+    # ── Un camión por local, o dos si puede (02-12-2026) ─────────────────
+    # Sin marcar, la carga de un local va entera en un camión; marcado, en dos
+    # a lo más. Se compara con el camión más grande (o los dos más grandes) de
+    # los elegidos, en kilos y en palets.
+    por_local = {}
+    for i in range(1, ctx["num_nodes"]):
+        if not (ctx.get("es_retiro") or [False] * ctx["num_nodes"])[i]:
+            por_local.setdefault(ctx.get("split_mapping", {}).get(i, i), []).append(i)
+    # Un local que exige frío sólo puede ir en los refrigerados (si no hay
+    # ninguno, lo dice SIN_CAMION_REFRIGERADO).
+    refrigerados = [k for k, f in enumerate(ctx["vehicle_free_base"]) if f]
+
+    def _flota(frio):
+        camiones = refrigerados if (frio and refrigerados) else range(len(ctx["vehicle_capacities_base"]))
+        return (sorted((ctx["vehicle_capacities_base"][k] for k in camiones), reverse=True),
+                sorted((ctx["vehicle_palets_base"][k] for k in camiones), reverse=True))
+
+    def _los_camiones(frio, cuantos):
+        # Se nombran los refrigerados sólo si hay también camiones sin frío.
+        if not (frio and refrigerados) or len(refrigerados) == len(ctx["vehicle_free_base"]):
+            return "el camión más grande lleva" if cuantos == 1 else "los dos camiones más grandes llevan"
+        if cuantos == 1:
+            return "el refrigerado más grande lleva"
+        return "el único refrigerado elegido lleva" if len(refrigerados) == 1 else "los dos refrigerados más grandes llevan"
+
+    varios = ctx.get("varios_camiones_local") or {}
+    no_caben = {1: [], MAXIMO_CAMIONES_POR_LOCAL: []}
+    # Los marcados que no caben en el camión más grande: van sí o sí en dos
+    # camiones de su grupo (ver «Grupos exclusivos» y «Refrigerados vs grupos»).
+    en_dos_camiones = {}
+    for local, nodos in sorted(por_local.items()):
+        cuantos = MAXIMO_CAMIONES_POR_LOCAL if varios.get(local) else 1
+        frio = any(ctx["extended_refrigerate"][n] for n in nodos)
+        kg_camiones, palets_camiones = _flota(frio)
+        kg = (ctx.get("kg_del_local") or {}).get(local, sum(ctx["extended_demands"][n] for n in nodos))
+        palets = sum(ctx["extended_palets"][n] for n in nodos)
+        nombre = _nombre_local(ctx["extended_locations"][nodos[0]], nodos[0])
+        kg_max, palets_max = sum(kg_camiones[:cuantos]), sum(palets_camiones[:cuantos])
+        if kg > kg_max or palets > palets_max + 1e-6:
+            no_caben[cuantos].append((nombre, kg, palets, kg_max, palets_max, _los_camiones(frio, cuantos)))
+        elif cuantos > 1 and (kg > kg_camiones[0] or palets > palets_camiones[0] + 1e-6):
+            en_dos_camiones[local] = (nombre, kg, palets, kg_camiones[0], palets_camiones[0], _los_camiones(frio, 1))
+
+    def _cuanto(kg, palets, palets_max):
+        return f"{_num(kg)} kg y {_num_justo(palets)} palets" if palets_max < ctx["PALLET_INF"] else f"{_num(kg)} kg"
+
+    if no_caben[1]:
+        problemas.append(ErrorOptimizacion(
+            "NO_CABE_EN_UN_CAMION",
+            "Hay locales cuya carga no cabe en ningún camión elegido, y van en un solo camión.",
+            detalle=[f"{nombre}: {_cuanto(kg, palets, pmax)}; {camiones} {_cuanto(kmax, pmax, pmax)}."
+                     for nombre, kg, palets, kmax, pmax, camiones in no_caben[1][:10]],
+            sugerencias=[
+                "Si el local puede recibir dos camiones, márcalo en su ficha (Ubicaciones › «Puede recibir más de un camión»).",
+                "O elige un camión más grande, o baja la carga.",
+            ],
+            datos={"locales": [x[0] for x in no_caben[1]]},
+        ))
+    if no_caben[MAXIMO_CAMIONES_POR_LOCAL]:
+        problemas.append(ErrorOptimizacion(
+            "NO_CABE_EN_DOS_CAMIONES",
+            "Hay locales cuya carga no cabe ni en los dos camiones más grandes elegidos (un local recibe a lo más dos).",
+            detalle=[f"{nombre}: {_cuanto(kg, palets, pmax)}; {camiones} {_cuanto(kmax, pmax, pmax)}."
+                     for nombre, kg, palets, kmax, pmax, camiones in no_caben[MAXIMO_CAMIONES_POR_LOCAL][:10]],
+            sugerencias=["Elige camiones más grandes (refrigerados, si el local exige frío) o baja la carga de esos locales."],
+            datos={"locales": [x[0] for x in no_caben[MAXIMO_CAMIONES_POR_LOCAL]]},
+        ))
+
     # ── Prioridad de zona (24-11-2026) ────────────────────────────────────
     # Un camión con prioridad no sale de su zona: un local de otra zona solo
     # lo pueden llevar los camiones sin prioridad (o los de su zona).
@@ -765,10 +998,12 @@ def revisar_factibilidad(ctx, diag):
 
     nota_zonas = ("No se mezclan zonas: un camión que va a la Región Metropolitana no reparte en otras "
                   "zonas, así que cada zona necesita su propio camión.")
-    grupos = _grupos_por_camion([_nodo(i) for i in entregas])
+    # Un local en partes (02-12-2026) cuenta una vez.
+    una_por_local = list({ctx.get("split_mapping", {}).get(i, i): i for i in entregas}.values())
+    grupos = _grupos_por_camion([_nodo(i) for i in una_por_local])
     if len(grupos) > ctx["base_num_vehicles"]:
         detalle = [f"{_etiqueta_grupo(g)}: {len(v)} local(es)." for g, v in sorted(grupos.items())]
-        sin_zonas = len(_grupos_por_camion([(i, _ident(i)) for i in entregas]))
+        sin_zonas = len(_grupos_por_camion([(i, _ident(i)) for i in una_por_local]))
         por_zonas = zonas is not None and sin_zonas <= ctx["base_num_vehicles"]
         problemas.append(ErrorOptimizacion(
             "ZONAS_EXCEDEN_CAMIONES" if por_zonas else "GRUPOS_EXCEDEN_CAMIONES",
@@ -788,6 +1023,37 @@ def revisar_factibilidad(ctx, diag):
             datos={"grupos": {_etiqueta_grupo(g): len(v) for g, v in grupos.items()},
                    "camiones": ctx["base_num_vehicles"]},
         ))
+    # Un local que no cabe en el camión más grande va en dos camiones de su
+    # grupo (02-12-2026), así que su grupo ocupa dos. Sin esto terminaba en «no
+    # encaja junto con el resto de las paradas»: Tottus CD en dos camiones más
+    # Walmart CD, que va solo, con dos camiones elegidos (cada camión hace un viaje).
+    faltan_camiones_por_reparto = False
+    if len(grupos) <= ctx["base_num_vehicles"] and en_dos_camiones:
+        mapa = ctx.get("split_mapping", {})
+        dobles = {g: [en_dos_camiones[mapa.get(i, i)] for i in v if mapa.get(i, i) in en_dos_camiones]
+                  for g, v in grupos.items()}
+        necesarios = sum(2 if dobles[g] else 1 for g in grupos)
+        if necesarios > ctx["base_num_vehicles"]:
+            faltan_camiones_por_reparto = True
+            problemas.append(ErrorOptimizacion(
+                "GRUPOS_EXCEDEN_CAMIONES",
+                "Faltan camiones: un local va en dos camiones y cada grupo necesita el suyo.",
+                detalle=[f"{nombre} no cabe en un camión ({_cuanto(kg, palets, pmax)}; {camiones} "
+                         f"{_cuanto(kmax, pmax, pmax)}): va en dos."
+                         for g in sorted(dobles) for nombre, kg, palets, kmax, pmax, camiones in dobles[g]]
+                       + ["Walmart y Cencosud no pueden ir en el mismo viaje que otros clientes "
+                          "(Punto Azul y La Vega sí pueden ir con Cencosud), así que cada grupo necesita su propio camión."]
+                       + ([nota_zonas] if zonas is not None else [])
+                       + [f"{_etiqueta_grupo(g)[:1].upper()}{_etiqueta_grupo(g)[1:]}: {2 if dobles[g] else 1} camión(es)."
+                          for g in sorted(grupos)]
+                       + [f"Hacen falta {necesarios} camiones. Camiones seleccionados: {ctx['base_num_vehicles']}."],
+                sugerencias=[
+                    f"Selecciona al menos {necesarios} camiones.",
+                    "O baja la carga del local que va en dos camiones, o deja un grupo para otra ruta.",
+                ],
+                datos={"grupos": {_etiqueta_grupo(g): (2 if dobles[g] else 1) for g in grupos},
+                       "camiones": ctx["base_num_vehicles"], "necesarios": necesarios},
+            ))
 
     # ── Refrigerados vs grupos ────────────────────────────────────────────
     # Cada camión atiende UN grupo por viaje (Walmart, Cencosud o el resto), y
@@ -824,19 +1090,52 @@ def revisar_factibilidad(ctx, diag):
                                        for g, n in grupos_frio.items()},
                        "refrigerados": len(camiones_refri)},
             ))
+        # Un local que exige frío y no cabe en el refrigerado más grande va en
+        # dos refrigerados de su grupo (02-12-2026). Si ya faltan camiones en
+        # total por el mismo reparto, eso basta.
+        elif camiones_refri and en_dos_camiones and not faltan_camiones_por_reparto:
+            mapa = ctx.get("split_mapping", {})
+            dobles_frio = {
+                g: sorted({en_dos_camiones[mapa.get(i, i)] for i in nodos if mapa.get(i, i) in en_dos_camiones})
+                for g, nodos in _grupos_por_camion([_nodo(i) for i in nodos_refrigerados]).items()
+            }
+            necesarios = sum(2 if d else 1 for d in dobles_frio.values())
+            if necesarios > len(camiones_refri):
+                problemas.append(ErrorOptimizacion(
+                    "REFRIGERADOS_INSUFICIENTES_POR_GRUPO",
+                    "Faltan camiones refrigerados: un local que exige frío va en dos camiones.",
+                    detalle=[f"{nombre} no cabe en un camión ({_cuanto(kg, palets, pmax)}; {camiones} "
+                             f"{_cuanto(kmax, pmax, pmax)}): va en dos refrigerados."
+                             for g in sorted(dobles_frio) for nombre, kg, palets, kmax, pmax, camiones in dobles_frio[g]]
+                           + ["Walmart y Cencosud no comparten camión con otros clientes, y cada camión "
+                              "atiende un solo grupo por viaje: cada grupo que exige frío necesita su propio refrigerado."]
+                           + ([nota_zonas] if zonas is not None else [])
+                           + [f"{_etiqueta_grupo(g, 'el resto de los clientes')[:1].upper()}"
+                              f"{_etiqueta_grupo(g, 'el resto de los clientes')[1:]}: {2 if d else 1} refrigerado(s)."
+                              for g, d in sorted(dobles_frio.items())]
+                           + [f"Hacen falta {necesarios} refrigerados. Refrigerados seleccionados: "
+                              f"{len(camiones_refri)} de {len(ctx['vehicle_free_base'])} camiones."],
+                    sugerencias=[
+                        f"Selecciona {necesarios - len(camiones_refri)} camión(es) refrigerado(s) más.",
+                        "O baja la carga del local que va en dos camiones, o deja un grupo para otra ruta.",
+                    ],
+                    datos={"grupos_frio": {_etiqueta_grupo(g, 'el resto de los clientes'): (2 if d else 1)
+                                           for g, d in dobles_frio.items()},
+                           "refrigerados": len(camiones_refri), "necesarios": necesarios},
+                ))
 
     # ── Máximo de paradas ─────────────────────────────────────────────────
     # Sólo las entregas, que son obligatorias: un retiro que no alcanza a
     # entrar queda fuera con su motivo (D7), no deja la ruta sin solución.
-    paradas_necesarias = len(entregas)
+    # Un local en partes cuenta una vez (en dos camiones serían dos paradas, pero eso es opcional).
+    paradas_necesarias = len({ctx["split_mapping"].get(i, i) for i in entregas})
     paradas_posibles = ctx["maximo_de_paradas"] * ctx["base_num_vehicles"]
     if paradas_necesarias > paradas_posibles:
         problemas.append(ErrorOptimizacion(
             "PARADAS_INSUFICIENTES",
             "El máximo de paradas por camión no alcanza para todos los locales.",
             detalle=[
-                f"Paradas a repartir: {paradas_necesarias} "
-                f"(algunos locales se dividen en dos si su carga no cabe en un camión).",
+                f"Paradas a repartir: {paradas_necesarias}.",
                 f"Tope actual: {ctx['maximo_de_paradas']} paradas × {ctx['base_num_vehicles']} camión(es) "
                 f"= {paradas_posibles}.",
             ],
@@ -1083,6 +1382,11 @@ def revisar_ventanas(ctx, diag):
 # busca la mejor ruta, sólo saber si existe alguna.
 
 RELAJACIONES = [
+    # Solo se prueba si un local que puede recibir dos camiones va en 3 partes o más (02-12-2026).
+    ("dos_camiones", "MAXIMO_DOS_CAMIONES_POR_LOCAL",
+     "La regla de que un local reciba a lo más dos camiones impide armar la ruta.",
+     ["Elige camiones más grandes para los locales que reciben dos camiones, o baja su carga.",
+      "O saca otros locales de esos camiones."]),
     # Solo se prueba si algún camión tiene prioridad de zona (24-11-2026).
     ("prioridad_zona", "PRIORIDAD_DE_ZONA",
      "La prioridad de zona de los camiones impide armar la ruta: los que tienen prioridad no salen de su zona "
@@ -1392,7 +1696,9 @@ def diagnosticar_infactibilidad(construir_modelo, ctx, diag, segundos_por_intent
     # «zonas» solo si se pidió no mezclarlas: si no, soltarla no cambia nada.
     relajaciones = [r for r in RELAJACIONES
                     if (r[0] != "zonas" or ctx.get("node_zona_clase") is not None)
-                    and (r[0] != "prioridad_zona" or any(ctx.get("vehicle_prioridad_base") or []))]
+                    and (r[0] != "prioridad_zona" or any(ctx.get("vehicle_prioridad_base") or []))
+                    and (r[0] != "dos_camiones"
+                         or any(len(n) >= 3 for n in (ctx.get("partes_por_local") or {}).values()))]
     for n_prueba, (clave, codigo, mensaje, sugerencias) in enumerate(relajaciones, start=1):
         update_job_status(diag.job_id, "diagnosticando",
                           f"Buscando la causa: probando sin «{clave}» ({n_prueba} de {len(relajaciones)})...",
@@ -1721,6 +2027,11 @@ def optimize():
         extended_closing_gap = [0]        
         extended_refrigerate = [False]
         split_mapping        = {}
+        # Locales que pueden recibir dos camiones (02-12-2026): {local: bool} y
+        # los nodos de cada uno que va en partes ({local: [nodos]}).
+        varios_camiones_local = {}
+        partes_por_local      = {}
+        kg_del_local          = {}   # los kilos de cada local, sin el redondeo de las partes
         # El horario de cada local (apertura, cierre, tolerancias), para su
         # nodo de retiro, que se arma después de todas las entregas.
         ventana_por_local    = {}
@@ -1810,7 +2121,14 @@ def optimize():
             if solo_retiro:
                 continue
 
-            if total_demand <= max_vehicle_capacity:
+            # Puede recibir dos camiones (02-12-2026): en partes. Si no, entero,
+            # aunque no quepa (revisar_factibilidad lo dice antes de calcular).
+            varios_camiones_local[idx_loc] = _varios_camiones(loc)
+            kg_del_local[idx_loc] = total_demand
+            partes = (_cuantas_partes(palets_total, total_demand, max_vehicle_capacity)
+                      if varios_camiones_local[idx_loc] else 1)
+
+            if partes <= 1:
                 extended_locations.append(loc)
                 extended_demands.append(int(total_demand))
                 extended_palets.append(palets_total)            
@@ -1822,48 +2140,24 @@ def optimize():
                 extended_refrigerate.append(requires_refrigeration)
                 split_mapping[len(extended_locations) - 1] = idx_loc
             else:
-                proportions = {
-                    p: (q / total_demand) if total_demand > 0 else 0
-                    for p, q in prod_quantities.items()
-                }
-                remaining = total_demand
-                remaining_per_product = prod_quantities.copy()
-                remaining_palets = palets_total  
-
-                while remaining > 0:
-                    amount = min(remaining, max_vehicle_capacity)
-                    split_loc = copy.deepcopy(loc)
-                    split_demand = {}
-                    if remaining - amount > 0:
-                        for p in all_products:
-                            q = int(round(amount * proportions[p]))
-                            q = min(q, remaining_per_product[p])
-                            split_demand[p] = q
-                            remaining_per_product[p] -= q
-                        frac = amount / max(remaining, 1)
-                        palets_assigned = frac * remaining_palets   
-                        palets_assigned = min(palets_assigned, remaining_palets)
-                    else:
-                        split_demand = remaining_per_product.copy()
-                        palets_assigned = remaining_palets            
-
-                    split_loc["demanda"] = {
-                        p: str(split_demand[p]) for p in all_products if split_demand[p] > 0
-                    }
-
-                    extended_locations.append(split_loc)
-                    extended_demands.append(int(sum(split_demand.values())))
-                    extended_palets.append(palets_assigned)          
+                # Una parte por palet (o dos mitades), con las cajas enteras.
+                cargas = _repartir_en_partes(loc.get("demanda", {}) or {}, loc.get("pesos", {}) or {}, partes)
+                nodos_del_local = []
+                for carga in cargas:
+                    parte = copy.deepcopy(loc)
+                    parte["demanda"] = {p: kg for p, kg in carga.items() if kg > 0}
+                    extended_locations.append(parte)
+                    extended_demands.append(int(round(sum(carga.values()))))
+                    extended_palets.append(palets_total / partes)
                     extended_wait.append(wait_minutes)
                     extended_deadline.append(deadline_minutes_rel)
                     extended_opening.append(opening_minutes_rel)
-                    extended_opening_gap.append(opening_gap)         
-                    extended_closing_gap.append(closing_gap)         
+                    extended_opening_gap.append(opening_gap)
+                    extended_closing_gap.append(closing_gap)
                     extended_refrigerate.append(requires_refrigeration)
                     split_mapping[len(extended_locations) - 1] = idx_loc
-
-                    remaining -= amount
-                    remaining_palets -= palets_assigned
+                    nodos_del_local.append(len(extended_locations) - 1)
+                partes_por_local[idx_loc] = nodos_del_local
 
         # ── Nodos de retiro (§4.2 del plan) ─────────────────────────────────
         # Uno por local con `retiro`, DESPUÉS de todas las entregas (así los
@@ -1896,6 +2190,7 @@ def optimize():
             retiro_info_nodo[nodo] = retiro
 
         num_nodes = len(extended_locations)
+        local_de_la_parte = {n: local for local, nodos in partes_por_local.items() for n in nodos}
         es_retiro = [i >= primer_retiro for i in range(num_nodes)]
         retiro_kg = [retiro_kg_nodo.get(i, 0.0) for i in range(num_nodes)]
         retiro_palets = [retiro_palets_nodo.get(i, 0.0) for i in range(num_nodes)]
@@ -1922,6 +2217,11 @@ def optimize():
             # Un retiro tiene su propia carga y es su propia parada (D6).
             if es_retiro[from_node] or es_retiro[to_node]:
                 return False
+
+            # Dos partes del mismo local (uno que puede recibir dos camiones,
+            # 02-12-2026): una sola parada y una sola descarga.
+            if split_mapping.get(from_node) is not None and split_mapping.get(from_node) == split_mapping.get(to_node):
+                return True
 
             # Extraemos los IDs de manera segura y los convertimos a string 
             # para evitar problemas si vienen como integer (ej. 6 vs "6")
@@ -1993,6 +2293,10 @@ def optimize():
             "extended_refrigerate": extended_refrigerate,
             "extended_time_matrix": extended_time_matrix,
             "split_mapping": split_mapping,
+            # Locales que pueden recibir dos camiones y sus partes (02-12-2026).
+            "varios_camiones_local": varios_camiones_local,
+            "partes_por_local": partes_por_local,
+            "kg_del_local": kg_del_local,
             "es_retiro": es_retiro,
             "retiro_kg": retiro_kg,
             "retiro_palets": retiro_palets,
@@ -2168,6 +2472,21 @@ def optimize():
                             routing.VehicleVar(node_idx).RemoveValue(v)
 
             solver = routing.solver()
+
+            # ── Un local que puede recibir dos camiones (02-12-2026): cada
+            #    parte va en el camión de la primera o en el de la última, así
+            #    que a lo más dos camiones (MAXIMO_CAMIONES_POR_LOCAL). Dos
+            #    vehículos virtuales distintos son dos camiones: uno solo
+            #    puede tener un modo activo por viaje. ──
+            if "dos_camiones" not in relajar:
+                for _nodos in partes_por_local.values():
+                    if len(_nodos) < 3:
+                        continue
+                    _primera = routing.VehicleVar(manager.NodeToIndex(_nodos[0]))
+                    _ultima = routing.VehicleVar(manager.NodeToIndex(_nodos[-1]))
+                    for _n in _nodos[1:-1]:
+                        _v = routing.VehicleVar(manager.NodeToIndex(_n))
+                        solver.Add(solver.IsEqualVar(_v, _primera) + solver.IsEqualVar(_v, _ultima) >= 1)
 
             # ── Un camión físico solo puede activar UN modo virtual por trip ──
             for base in range(base_num_vehicles):
@@ -3117,6 +3436,9 @@ def optimize():
 
             if not deliveries:
                 continue
+            # Las partes seguidas de un local son una sola entrega (02-12-2026).
+            if local_de_la_parte:
+                deliveries = _juntar_partes_del_local(deliveries, local_de_la_parte, extended_palets)
             trip_kg = sum((d["totals"]["kg"] for d in deliveries if d.get("totals")), 0.0)
             trip_units_vals = [d["totals"].get("units") for d in deliveries if d.get("totals")]
             trip_units_sum = sum((u for u in trip_units_vals if u is not None), 0.0)
@@ -3126,10 +3448,16 @@ def optimize():
             trip_kg_retiro = sum(d["retiro"]["kg"] for d in retiros_del_viaje)
             trip_palets_retiro = sum(d["retiro"]["palets"] for d in retiros_del_viaje)
 
-            raw_route = [0] + [
-                extended_locations[n].get("id") if n else 0
-                for n in [node for node in route_nodes]
-            ] + [0]
+            raw_route = [0]
+            _previo_en_ruta = None
+            for n in route_nodes:
+                # Dos partes seguidas del mismo local (02-12-2026) son una parada.
+                if n and local_de_la_parte.get(n) is not None and local_de_la_parte.get(n) == local_de_la_parte.get(_previo_en_ruta):
+                    _previo_en_ruta = n
+                    continue
+                raw_route.append(extended_locations[n].get("id") if n else 0)
+                _previo_en_ruta = n
+            raw_route.append(0)
             cleaned_route = [raw_route[0]]
             for n in raw_route[1:]:
                 if not (n == 0 and cleaned_route[-1] == 0):
@@ -3340,6 +3668,14 @@ def optimize():
                      f"{_num_justo(total_kg_retiro)} kg de vuelta" if nodos_retiro else "") + ".")
         update_job_status(job_id, "completado", "Optimización finalizada exitosamente.", 100)
 
+        # Los locales que quedaron en dos camiones (02-12-2026): cada entrega
+        # dice con cuántos va y lo que lleva el local entre todos.
+        locales_en_dos_camiones = _marcar_repartos(list(vehicle_trips.values()))
+        if locales_en_dos_camiones:
+            diag.info("LOCALES_EN_DOS_CAMIONES",
+                      "Van en dos camiones: " + ", ".join(
+                          f"{x['identificador'] or x['location_id']} (ID {x['location_id']})" for x in locales_en_dos_camiones) + ".")
+
         return jsonify({
             "status": "success",
             "avisos": diag.mensajes("aviso"),
@@ -3373,6 +3709,9 @@ def optimize():
                 "avg_vehicle_time_minutes_drive": int(round(avg_vehicle_time_drive)),
                 "retiros": {"pedidos": len(nodos_retiro),
                             "planificados": len(nodos_retiro) - len(retiros_sin_planificar)},
+                # Los locales que pueden recibir dos camiones (02-12-2026) y los que quedaron en dos.
+                "varios_camiones": {"marcados": sum(1 for v in varios_camiones_local.values() if v),
+                                    "en_dos_camiones": locales_en_dos_camiones},
             },
             "totals": {
                 "total_distance": round(total_distance, 2),

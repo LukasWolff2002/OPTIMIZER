@@ -18,7 +18,7 @@ Los puntos ya resueltos en la última tanda están en el
 | A1 | Todos los locales son obligatorios | **Alto** — un local imposible deja la ruta sin solución | Medio |
 | A3 | ~~La hora de salida admite 12 h de holgura~~ · **HECHO** | Medio | hecho |
 | A4 | Ventanas que cruzan medianoche se asumen del día siguiente | Medio | Medio |
-| A5 | Dividir un local duplica su tiempo de descarga | Medio | ~20 líneas |
+| A5 | ~~Dividir un local duplica su tiempo de descarga~~ · **HECHO** (02-12-2026) | Medio | hecho |
 | B1–B4 | Reglas de negocio escritas en el código | Medio — cambiarlas exige desplegar | Medio-alto |
 | B5 | ~~Tres vehículos virtuales por camión, siempre~~ · **HECHO** (rinde menos de lo que supuse) | Bajo | hecho |
 | C3 | El candado de concurrencia vive sólo en Rails | Medio | ~20 líneas |
@@ -165,6 +165,13 @@ compartida: si el nodo anterior de la ruta es **otro trozo del mismo local**, el
 servicio del segundo trozo se reduce (a un tiempo de recarga configurable) y no
 suma parada. El código de `is_shared_warehouse_pair` hace exactamente eso, sólo
 hay que generalizarlo a "mismo `location_id`". **Esfuerzo: bajo.**
+
+**HECHO** (02-12-2026, con «Un local en dos camiones» del [README](../README.md)):
+un local ya no se parte solo; se parte únicamente si la app lo marca
+(`varios_camiones`). `is_shared_warehouse_pair` trata dos partes seguidas del
+mismo local como una parada con una sola descarga, y la respuesta las junta en
+una entrega. En otro camión, la parte paga su descarga completa: es otra llegada
+al andén.
 
 ---
 

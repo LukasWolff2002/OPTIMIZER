@@ -100,7 +100,7 @@ def test_sin_marcar_si_no_cabe_en_ningun_camion_se_avisa_antes_de_calcular(paylo
     http, r = optimizar(flota(payload, 1000, 4))
     assert http == 400 and r["error_code"] == "NO_CABE_EN_UN_CAMION"
     assert r["detalle"] == ["TOTTUS CD (ID 70): 392 kg y 5 palets; el camión más grande lleva 1.000 kg y 4 palets."]
-    assert r["sugerencias"][0].startswith("Si el local puede recibir dos camiones, márcalo en su ficha")
+    assert r["sugerencias"][0].startswith("Si el local puede recibir dos camiones, activa «Hasta 2 camiones» en ese local")
 
 
 def test_sin_marcar_tampoco_se_parte_por_kilos_como_antes(payload):

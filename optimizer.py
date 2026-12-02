@@ -861,7 +861,8 @@ def revisar_factibilidad(ctx, diag):
             detalle=[f"{nombre}: {_cuanto(kg, palets, pmax)}; {camiones} {_cuanto(kmax, pmax, pmax)}."
                      for nombre, kg, palets, kmax, pmax, camiones in no_caben[1][:10]],
             sugerencias=[
-                "Si el local puede recibir dos camiones, márcalo en su ficha (Ubicaciones › «Puede recibir más de un camión»).",
+                "Si el local puede recibir dos camiones, activa «Hasta 2 camiones» en ese local al editar la solicitud "
+                "(vale sólo para esta optimización) o márcalo en su ficha (Ubicaciones › «Puede recibir más de un camión»).",
                 "O elige un camión más grande, o baja la carga.",
             ],
             datos={"locales": [x[0] for x in no_caben[1]]},

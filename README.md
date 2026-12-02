@@ -164,8 +164,10 @@ viejo ignora `vehicle_zona_prioridad` y repartiría sin respetarla.
 Pedido del usuario: «Un local puede ser repartido por dos camiones. En ese caso
 hay que indicar cual local se puede repartir por uno o mas camiones». Se marca en
 la ficha del local (`bd_teruel`: `locations.varios_camiones`, «Puede recibir más
-de un camión»). Partieron marcados Aramark, Nicolas Palma, Walmart CD, Tottus CD
-y Jumbo Quillota Ariztia: los que ya habían recibido dos camiones.
+de un camión») y, para una sola optimización, con «Hasta 2 camiones» en el
+paso 2 del optimizador o al editar la solicitud: la app manda lo elegido ahí.
+Partieron marcados Aramark, Nicolas Palma, Walmart CD, Tottus CD y Jumbo
+Quillota Ariztia: los que ya habían recibido dos camiones.
 
 **Entrada.** `locations[].varios_camiones` (`true`/`false`; sin la clave, `false`).
 
@@ -174,7 +176,8 @@ y Jumbo Quillota Ariztia: los que ya habían recibido dos camiones.
 - **Sin marcar, entero en un camión.** Antes, un local más grande que el camión
   más grande se partía solo, por kilos y sin avisar. Ahora, si no cabe en
   ningún camión elegido (kilos o palets), es `NO_CABE_EN_UN_CAMION` antes de
-  calcular, y la sugerencia es marcarlo en su ficha.
+  calcular, y la sugerencia es activar «Hasta 2 camiones» en la solicitud o
+  marcarlo en su ficha.
 - **Marcado, en dos camiones si arma mejores rutas**, aunque quepa en uno. El
   local entra al modelo en partes (`_cuantas_partes`): una por palet (un medio
   palet ocupa un lugar), dos mitades si no trae palets, a lo más

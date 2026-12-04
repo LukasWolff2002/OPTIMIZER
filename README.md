@@ -37,6 +37,8 @@ OptimizerController#create
 | `job_id` | Id de la `OptimizerRequest`, para publicar el progreso en Redis |
 | `locations[].retiro` | **Nuevo (17-11-2026).** Lo que el camión va a BUSCAR al local: `{"kg", "palets", "minutos", "lineas"}`. Ver «Retiros» |
 | `locations[].varios_camiones` | **Nuevo (02-12-2026).** `true`: su carga se puede repartir en dos camiones. Sin la clave, va entera en uno. Ver «Un local en dos camiones» |
+| `vehicle_grande` | **Nuevo (04-12-2026).** `true`/`false` por camión, en el orden de los demás `vehicle_*`. Sin la clave no se aplica la regla de los camiones grandes. Ver «Camiones grandes» |
+| `locations[].solo_camiones_grandes` | **Nuevo (04-12-2026).** `true`: sólo un camión grande puede ir (también a retirar) |
 
 ## Contrato de salida
 
@@ -211,6 +213,45 @@ y el evento `LOCALES_EN_DOS_CAMIONES` del log los nombra.
 **Despliegue.** Este servicio va ANTES que la app: uno viejo ignora
 `varios_camiones` y seguiría partiendo por kilos sin avisar.
 
+## Camiones grandes (04-12-2026)
+
+Pedido del usuario: «hay camiones que se consideran grandes y otros no, segun
+una variable true false que va en la tabla de camiones y locales que solo
+aceptan camiones grandes. Implementa esa restriccion». En `bd_teruel`,
+`trucks.grande` (Camiones › «Tamaño») y `locations.solo_camiones_grandes`
+(Ubicaciones › «Sólo acepta camiones grandes»); nadie parte marcado.
+
+**Entrada.** `vehicle_grande`: uno por camión, en el orden de los demás
+`vehicle_*`. Un largo distinto de `max_vehicles` es un 400. Sin la clave (una
+app de antes) la regla no se aplica. `locations[].solo_camiones_grandes`
+(`true`/`false`; sin la clave, `false`).
+
+**Reglas** (decisiones del usuario):
+
+- **Sólo en un camión grande.** Un local que sólo acepta camiones grandes no va
+  en otro (regla dura, `RemoveValue`), y tampoco su retiro: si no hay un camión
+  grande que pase o quede libre, el retiro queda fuera con ese motivo. Si va en
+  dos camiones, los dos son grandes.
+- **Con frío, grande y refrigerado.** Si además exige frío, sólo le sirve un
+  camión que sea las dos cosas.
+
+**Antes de calcular.** `SIN_CAMION_GRANDE`: ningún camión elegido le sirve
+(no hay grandes, o ninguno grande es refrigerado), con los locales.
+`CAPACIDAD_GRANDES_INSUFICIENTE`: la carga de esos locales no cabe en los
+grandes elegidos (kilos y palets). `GRANDES_INSUFICIENTES_POR_GRUPO`: como con
+el frío, cada grupo (Walmart, Cencosud, el resto) necesita su propio camión
+grande, y dos si uno de sus locales va en dos camiones. `NO_CABE_EN_UN_CAMION`
+y `NO_CABE_EN_DOS_CAMIONES` comparan con los grandes («el más grande de los
+camiones grandes», «el único camión grande elegido»). Si el solver no encuentra
+solución, el diagnóstico prueba soltar `camion_grande` (`SOLO_CAMIONES_GRANDES`)
+y el motivo de un local dice cuántos de los camiones son grandes.
+
+**Salida.** El evento `CAMIONES_GRANDES` del log dice cuántos camiones son
+grandes y qué locales sólo los aceptan.
+
+**Despliegue.** Este servicio va ANTES que la app: uno viejo ignora
+`vehicle_grande` y mandaría cualquier camión a esos locales.
+
 ## Cómo se explica un fallo
 
 Tres capas, de la más barata a la más cara:
@@ -246,7 +287,9 @@ no "es imposible": son problemas distintos con soluciones opuestas.
 `REFRIGERACION` · `GRUPOS_EXCLUSIVOS` · `SIN_SOLUCION` · `ERROR_INTERNO` ·
 `RETIRO_MAS_GRANDE_QUE_EL_CAMION` · `RETIRO_INVALIDO` ·
 `NO_CABE_EN_UN_CAMION` · `NO_CABE_EN_DOS_CAMIONES` · `MAXIMO_DOS_CAMIONES_POR_LOCAL`
-(el diagnóstico: soltar «a lo más dos camiones» haría aparecer una ruta)
+(el diagnóstico: soltar «a lo más dos camiones» haría aparecer una ruta) ·
+`SIN_CAMION_GRANDE` · `CAPACIDAD_GRANDES_INSUFICIENTE` · `GRANDES_INSUFICIENTES_POR_GRUPO` ·
+`SOLO_CAMIONES_GRANDES` (el diagnóstico)
 
 Avisos (la ruta sale igual): `RETIROS_EXCEDEN_LA_FLOTA` (los retiros juntos
 pasan de la flota: alguno va a quedar fuera) y `RETIRO_SIN_PLANIFICAR`.
@@ -300,6 +343,13 @@ partía solo); marcado y cabe en uno, una sola entrega y una sola parada;
 marcado y no cabe en uno, dos camiones con las cajas enteras y el `reparto`;
 a lo más dos camiones; Tottus en dos camiones más Walmart CD necesitan tres; y
 con frío cuentan sólo los refrigerados.
+
+`tests/test_camiones_grandes.py` (11 pruebas): sin `vehicle_grande`, como
+siempre; un largo que no calza; el local va en el camión grande (en las dos
+posiciones); sin camión grande, y sin uno grande y refrigerado; la carga de esos
+locales en los grandes; un grande por grupo; un local en dos camiones grandes;
+el retiro en un local de grandes; y el motivo cuando el grande no alcanza a
+llegar.
 
 ## Puntos críticos y plan de mejora
 

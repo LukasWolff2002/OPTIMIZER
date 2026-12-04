@@ -546,6 +546,25 @@ def _leer_bool(valor, por_defecto):
     return bool(valor) and str(valor).strip().lower() not in ("false", "0", "")
 
 
+# ── Camiones grandes (pedido del usuario, 04-12-2026) ───────────────────────
+# «hay camiones que se consideran grandes y otros no, segun una variable true
+# false que va en la tabla de camiones y locales que solo aceptan camiones
+# grandes» (en bd_teruel, trucks.grande y locations.solo_camiones_grandes).
+# Llegan en `vehicle_grande` (uno por camión, en el orden de los demás
+# `vehicle_*`) y `locations[].solo_camiones_grandes`. Decisiones del usuario:
+#   · un local que sólo acepta camiones grandes va sólo en uno grande (regla
+#     dura), también su retiro y las dos partes si va en dos camiones;
+#   · sin `vehicle_grande` (una app de antes) la regla no se aplica.
+def _leer_grandes(valores, n):
+    """Si cada camión es grande: (lista, None), (None, None) sin la clave o
+    (None, error) si no calza con la flota (es un error de la aplicación)."""
+    if valores is None:
+        return None, None
+    if not isinstance(valores, list) or len(valores) != n:
+        return None, "vehicle_grande no coincide con max_vehicles"
+    return [_leer_bool(v, por_defecto=False) for v in valores], None
+
+
 # ── Retiros (17-11-2026, docs/PLAN_PARADAS_DE_RETIRO.md de bd_teruel, §4) ───
 # Un local puede traer, además de `demanda`, un objeto `retiro` con lo que el
 # camión va a BUSCAR (cajas de despacho, envases u otra cosa):
@@ -816,22 +835,36 @@ def revisar_factibilidad(ctx, diag):
     for i in range(1, ctx["num_nodes"]):
         if not (ctx.get("es_retiro") or [False] * ctx["num_nodes"])[i]:
             por_local.setdefault(ctx.get("split_mapping", {}).get(i, i), []).append(i)
-    # Un local que exige frío sólo puede ir en los refrigerados (si no hay
-    # ninguno, lo dice SIN_CAMION_REFRIGERADO).
+    # Un local que exige frío sólo puede ir en los refrigerados, y uno que sólo
+    # acepta camiones grandes (04-12-2026), sólo en los grandes. Si no hay
+    # ninguno que le sirva, lo dicen SIN_CAMION_REFRIGERADO y SIN_CAMION_GRANDE.
+    todos_los_camiones = range(len(ctx["vehicle_capacities_base"]))
     refrigerados = [k for k, f in enumerate(ctx["vehicle_free_base"]) if f]
+    grandes = [k for k, g in enumerate(ctx.get("vehicle_grande_base") or []) if g]
+    solo_grandes = ctx.get("node_solo_grandes") or [False] * ctx["num_nodes"]
 
-    def _flota(frio):
-        camiones = refrigerados if (frio and refrigerados) else range(len(ctx["vehicle_capacities_base"]))
+    def _elegibles(frio, grande):
+        return [k for k in todos_los_camiones
+                if (not frio or not refrigerados or k in refrigerados) and (not grande or k in grandes)]
+
+    def _flota(camiones):
         return (sorted((ctx["vehicle_capacities_base"][k] for k in camiones), reverse=True),
                 sorted((ctx["vehicle_palets_base"][k] for k in camiones), reverse=True))
 
-    def _los_camiones(frio, cuantos):
-        # Se nombran los refrigerados sólo si hay también camiones sin frío.
-        if not (frio and refrigerados) or len(refrigerados) == len(ctx["vehicle_free_base"]):
+    def _los_camiones(frio, grande, camiones, cuantos):
+        # Se nombran los refrigerados o los grandes sólo si dejan fuera a alguno.
+        if len(camiones) == len(todos_los_camiones):
             return "el camión más grande lleva" if cuantos == 1 else "los dos camiones más grandes llevan"
+        if not grande:
+            if cuantos == 1:
+                return "el refrigerado más grande lleva"
+            return "el único refrigerado elegido lleva" if len(camiones) == 1 else "los dos refrigerados más grandes llevan"
+        con_frio = frio and refrigerados and len(refrigerados) < len(todos_los_camiones)
+        clase, uno = (("camiones grandes y refrigerados", "camión grande y refrigerado") if con_frio
+                      else ("camiones grandes", "camión grande"))
         if cuantos == 1:
-            return "el refrigerado más grande lleva"
-        return "el único refrigerado elegido lleva" if len(refrigerados) == 1 else "los dos refrigerados más grandes llevan"
+            return f"el más grande de los {clase} lleva"
+        return f"el único {uno} elegido lleva" if len(camiones) == 1 else f"los dos más grandes de los {clase} llevan"
 
     varios = ctx.get("varios_camiones_local") or {}
     no_caben = {1: [], MAXIMO_CAMIONES_POR_LOCAL: []}
@@ -841,15 +874,21 @@ def revisar_factibilidad(ctx, diag):
     for local, nodos in sorted(por_local.items()):
         cuantos = MAXIMO_CAMIONES_POR_LOCAL if varios.get(local) else 1
         frio = any(ctx["extended_refrigerate"][n] for n in nodos)
-        kg_camiones, palets_camiones = _flota(frio)
+        grande = any(solo_grandes[n] for n in nodos)
+        camiones = _elegibles(frio, grande)
+        if not camiones:
+            continue  # ningún camión le sirve: lo dice SIN_CAMION_GRANDE
+        kg_camiones, palets_camiones = _flota(camiones)
         kg = (ctx.get("kg_del_local") or {}).get(local, sum(ctx["extended_demands"][n] for n in nodos))
         palets = sum(ctx["extended_palets"][n] for n in nodos)
         nombre = _nombre_local(ctx["extended_locations"][nodos[0]], nodos[0])
         kg_max, palets_max = sum(kg_camiones[:cuantos]), sum(palets_camiones[:cuantos])
         if kg > kg_max or palets > palets_max + 1e-6:
-            no_caben[cuantos].append((nombre, kg, palets, kg_max, palets_max, _los_camiones(frio, cuantos)))
+            no_caben[cuantos].append((nombre, kg, palets, kg_max, palets_max,
+                                      _los_camiones(frio, grande, camiones, cuantos)))
         elif cuantos > 1 and (kg > kg_camiones[0] or palets > palets_camiones[0] + 1e-6):
-            en_dos_camiones[local] = (nombre, kg, palets, kg_camiones[0], palets_camiones[0], _los_camiones(frio, 1))
+            en_dos_camiones[local] = (nombre, kg, palets, kg_camiones[0], palets_camiones[0],
+                                      _los_camiones(frio, grande, camiones, 1))
 
     def _cuanto(kg, palets, palets_max):
         return f"{_num(kg)} kg y {_num_justo(palets)} palets" if palets_max < ctx["PALLET_INF"] else f"{_num(kg)} kg"
@@ -980,6 +1019,52 @@ def revisar_factibilidad(ctx, diag):
                     sugerencias=["Suma otro camión refrigerado o reparte la carga en otra fecha."],
                     datos={"kg_refrigerado": kg_refri, "capacidad_refrigerada": cap_refri},
                 ))
+
+    # ── Camiones grandes (04-12-2026) ─────────────────────────────────────
+    # Un local que sólo acepta camiones grandes necesita uno grande (y
+    # refrigerado, si exige frío). Sólo las entregas: un retiro sin camión
+    # queda fuera con su motivo (D7). Cada local una vez (sus partes, juntas).
+    es_retiro_g = ctx.get("es_retiro") or [False] * ctx["num_nodes"]
+    nodos_solo_grandes = [i for i in range(1, ctx["num_nodes"]) if solo_grandes[i] and not es_retiro_g[i]]
+    locales_solo_grandes = {}
+    for i in nodos_solo_grandes:
+        locales_solo_grandes.setdefault(ctx.get("split_mapping", {}).get(i, i), []).append(i)
+    sin_camion_grande = {}
+    for local, nodos in locales_solo_grandes.items():
+        frio = any(ctx["extended_refrigerate"][n] for n in nodos)
+        if not _elegibles(frio, True):
+            nombre = _nombre_local(ctx["extended_locations"][nodos[0]], nodos[0])
+            sin_camion_grande[local] = (
+                f"{nombre}: sólo acepta camiones grandes y exige frío; ningún camión elegido es grande y refrigerado."
+                if grandes and frio and refrigerados else f"{nombre}: sólo acepta camiones grandes.")
+    if sin_camion_grande:
+        problemas.append(ErrorOptimizacion(
+            "SIN_CAMION_GRANDE",
+            "Hay locales que sólo aceptan camiones grandes y ningún camión elegido les sirve.",
+            detalle=list(sin_camion_grande.values())[:10]
+                    + [f"Camiones grandes elegidos: {len(grandes)} de {len(todos_los_camiones)}."],
+            sugerencias=["Elige un camión grande (si lo es, márcalo como grande en su ficha, en Camiones).",
+                         "O saca esos locales de esta ruta."],
+            datos={"locales": [t.split(":")[0] for t in sin_camion_grande.values()], "grandes": len(grandes)},
+        ))
+    elif locales_solo_grandes:
+        kg_g = sum((ctx.get("kg_del_local") or {}).get(local, sum(ctx["extended_demands"][n] for n in nodos))
+                   for local, nodos in locales_solo_grandes.items())
+        palets_g = sum(ctx["extended_palets"][i] for i in nodos_solo_grandes)
+        cap_kg_g = sum(ctx["vehicle_capacities_base"][k] for k in grandes)
+        cap_palets_g = sum(ctx["vehicle_palets_base"][k] for k in grandes)
+        tope_palets = cap_palets_g if all(ctx["vehicle_palets_base"][k] < ctx["PALLET_INF"] for k in grandes) \
+            else ctx["PALLET_INF"]
+        if kg_g > cap_kg_g or palets_g > tope_palets + 1e-6:
+            problemas.append(ErrorOptimizacion(
+                "CAPACIDAD_GRANDES_INSUFICIENTE",
+                "La carga de los locales que sólo aceptan camiones grandes no cabe en los camiones grandes elegidos.",
+                detalle=[f"Carga de esos locales: {_cuanto(kg_g, palets_g, tope_palets)}.",
+                         f"Camiones grandes elegidos: {len(grandes)}, que llevan {_cuanto(cap_kg_g, cap_palets_g, tope_palets)}."],
+                sugerencias=["Agrega otro camión grande (si lo es, márcalo como grande en su ficha, en Camiones).",
+                             "O baja la carga de esos locales o saca alguno de esta ruta."],
+                datos={"kg": kg_g, "palets": palets_g, "capacidad_kg": cap_kg_g, "capacidad_palets": cap_palets_g},
+            ))
 
     # ── Grupos exclusivos: cada camión sólo puede tomar UN grupo por viaje ──
     # Sin mezclar zonas, cada grupo además se parte por zona (Región
@@ -1124,6 +1209,41 @@ def revisar_factibilidad(ctx, diag):
                                            for g, d in dobles_frio.items()},
                            "refrigerados": len(camiones_refri), "necesarios": necesarios},
                 ))
+
+    # ── Camiones grandes vs grupos (04-12-2026) ───────────────────────────
+    # Como con el frío: cada camión atiende un grupo por viaje, así que los
+    # locales que sólo aceptan camiones grandes necesitan un grande por grupo
+    # (dos, si uno de ellos va en dos camiones).
+    if locales_solo_grandes and grandes and not sin_camion_grande:
+        mapa = ctx.get("split_mapping", {})
+        grupos_g = _grupos_por_camion([_nodo(i) for i in nodos_solo_grandes])
+        dobles_g = {g: sorted({en_dos_camiones[mapa.get(i, i)][0] for i in nodos if mapa.get(i, i) in en_dos_camiones})
+                    for g, nodos in grupos_g.items()}
+        necesarios_g = sum(2 if d else 1 for d in dobles_g.values())
+        if necesarios_g > len(grandes):
+            def _locales_del_grupo(nodos):
+                return ", ".join(sorted({_nombre_local(ctx["extended_locations"][i], i) for i in nodos}))
+            problemas.append(ErrorOptimizacion(
+                "GRANDES_INSUFICIENTES_POR_GRUPO",
+                "Faltan camiones grandes: los locales que sólo los aceptan no pueden ir todos juntos.",
+                detalle=["Walmart y Cencosud no comparten camión con otros clientes, y cada camión atiende un solo "
+                         "grupo por viaje: cada grupo con locales que sólo aceptan camiones grandes necesita su "
+                         "propio camión grande."]
+                       + ([nota_zonas] if zonas is not None else [])
+                       + [f"{_etiqueta_grupo(g, 'el resto de los clientes')[:1].upper()}"
+                          f"{_etiqueta_grupo(g, 'el resto de los clientes')[1:]}: {_locales_del_grupo(nodos)}"
+                          + (" (uno va en dos camiones)" if dobles_g[g] else "") + "."
+                          for g, nodos in sorted(grupos_g.items())]
+                       + [f"Hacen falta {necesarios_g} camiones grandes. Camiones grandes elegidos: "
+                          f"{len(grandes)} de {len(todos_los_camiones)}."],
+                sugerencias=[
+                    f"Selecciona {necesarios_g - len(grandes)} camión(es) grande(s) más.",
+                    "O deja los locales de uno de esos grupos para otra ruta.",
+                ],
+                datos={"grupos": {_etiqueta_grupo(g, 'el resto de los clientes'): (2 if d else 1)
+                                  for g, d in dobles_g.items()},
+                       "grandes": len(grandes), "necesarios": necesarios_g},
+            ))
 
     # ── Máximo de paradas ─────────────────────────────────────────────────
     # Sólo las entregas, que son obligatorias: un retiro que no alcanza a
@@ -1388,6 +1508,12 @@ RELAJACIONES = [
      "La regla de que un local reciba a lo más dos camiones impide armar la ruta.",
      ["Elige camiones más grandes para los locales que reciben dos camiones, o baja su carga.",
       "O saca otros locales de esos camiones."]),
+    # Solo se prueba si algún local sólo acepta camiones grandes (04-12-2026).
+    ("camion_grande", "SOLO_CAMIONES_GRANDES",
+     "Los locales que sólo aceptan camiones grandes impiden armar la ruta: los camiones grandes elegidos "
+     "no alcanzan para ellos.",
+     ["Agrega otro camión grande (o márcalo como grande en su ficha, en Camiones, si lo es).",
+      "O saca de esta ruta alguno de los locales que sólo aceptan camiones grandes."]),
     # Solo se prueba si algún camión tiene prioridad de zona (24-11-2026).
     ("prioridad_zona", "PRIORIDAD_DE_ZONA",
      "La prioridad de zona de los camiones impide armar la ruta: los que tienen prioridad no salen de su zona "
@@ -1459,6 +1585,10 @@ def _motivo_probable_del_descarte(i, ctx):
     if ctx["extended_refrigerate"][i] and not any(ctx["vehicle_free_base"]):
         return "exige camión refrigerado y no hay ninguno seleccionado"
 
+    solo_grandes_i = (ctx.get("node_solo_grandes") or [False] * ctx["num_nodes"])[i]
+    if solo_grandes_i and not any(ctx.get("vehicle_grande_base") or []):
+        return "sólo acepta camiones grandes y no hay ninguno seleccionado"
+
     antes = (ctx.get("antes_de_abrir") or [False] * ctx["num_nodes"])[i]
 
     # La matriz ya está extendida: se indexa con el nodo, no con el local original.
@@ -1501,6 +1631,13 @@ def _motivo_probable_del_descarte(i, ctx):
             return (f"es de {donde} y solo {len(pueden)} de los {len(prioridades)} camiones pueden ir ahí "
                     f"(los demás tienen prioridad de otra zona): no encaja dentro de sus tiempos")
 
+    if solo_grandes_i:
+        flota = ctx["vehicle_grande_base"]
+        n_grandes = sum(1 for g in flota if g)
+        if n_grandes < len(flota):
+            return (f"sólo acepta camiones grandes y solo {n_grandes} de los {len(flota)} camiones lo son: "
+                    f"no encaja dentro de sus tiempos")
+
     if ctx.get("node_zona_clase") is not None:
         zona = {ZONA_METRO: "de la Región Metropolitana", ZONA_OTRA: "de otras zonas"}.get(
             ctx["node_zona_clase"][i], "de su zona")
@@ -1539,9 +1676,13 @@ def _motivo_del_retiro_sin_planificar(i, ctx, rutas, camiones_libres):
 
     prioridades = ctx.get("vehicle_prioridad_base") or [None] * ctx["base_num_vehicles"]
     zona_prioridad = (ctx.get("node_zona_prioridad") or [None] * ctx["num_nodes"])[i]
+    # Un retiro en un local que sólo acepta camiones grandes, sólo en uno grande (04-12-2026).
+    solo_grandes_i = (ctx.get("node_solo_grandes") or [False] * ctx["num_nodes"])[i]
+    grandes_base = ctx.get("vehicle_grande_base") or [True] * ctx["base_num_vehicles"]
 
-    def _puede_ir(base):  # un camión con prioridad no sale de su zona
-        return prioridades[base] is None or prioridades[base] == zona_prioridad
+    def _puede_ir(base):  # un camión con prioridad no sale de su zona; uno chico no va donde sólo entran grandes
+        return ((prioridades[base] is None or prioridades[base] == zona_prioridad)
+                and (not solo_grandes_i or grandes_base[base]))
 
     candidatos = []
     for r in rutas:
@@ -1568,6 +1709,8 @@ def _motivo_del_retiro_sin_planificar(i, ctx, rutas, camiones_libres):
             "conduccion": int(round(tiempos[0][i] + tiempos[i][0])),
         })
     if not candidatos:
+        if solo_grandes_i:
+            return "sólo acepta camiones grandes y ningún camión grande pasa por ahí ni queda libre para ir a retirar"
         return "ningún camión de su zona pasa por ahí y no queda un camión libre para ir a retirar"
 
     # 1) El horario: el tope de llegada es el de una entrega (cierre −
@@ -1698,6 +1841,7 @@ def diagnosticar_infactibilidad(construir_modelo, ctx, diag, segundos_por_intent
     relajaciones = [r for r in RELAJACIONES
                     if (r[0] != "zonas" or ctx.get("node_zona_clase") is not None)
                     and (r[0] != "prioridad_zona" or any(ctx.get("vehicle_prioridad_base") or []))
+                    and (r[0] != "camion_grande" or any(ctx.get("node_solo_grandes") or []))
                     and (r[0] != "dos_camiones"
                          or any(len(n) >= 3 for n in (ctx.get("partes_por_local") or {}).values()))]
     for n_prueba, (clave, codigo, mensaje, sugerencias) in enumerate(relajaciones, start=1):
@@ -1952,6 +2096,10 @@ def optimize():
             return jsonify(error=_error_prioridad), 400
         hay_prioridades = any(vehicle_prioridad_base)
         zonas_con_prioridad = {p for p in vehicle_prioridad_base if p}
+        # Camiones grandes (04-12-2026, ver _leer_grandes): None = sin el dato.
+        vehicle_grande_base, _error_grande = _leer_grandes(data.get("vehicle_grande"), base_num_vehicles)
+        if _error_grande:
+            return jsonify(error=_error_grande), 400
 
         PALLET_INF = 10**9
         try:
@@ -2201,6 +2349,12 @@ def optimize():
                       for i, loc in enumerate(extended_locations)]
         node_zona_clase = [_zona_clase(loc.get("zona")) for loc in extended_locations]
         node_zona_prioridad = [_zona_de_prioridad(loc.get("zona")) for loc in extended_locations]
+        # Sólo camiones grandes (04-12-2026): la entrega, sus partes y su retiro
+        # (copias del local). Sin `vehicle_grande` no se aplica.
+        node_solo_grandes = [i > 0 and vehicle_grande_base is not None
+                             and _leer_bool(loc.get("solo_camiones_grandes"), por_defecto=False)
+                             for i, loc in enumerate(extended_locations)]
+        hay_solo_grandes = any(node_solo_grandes)
         # Locales cuya descarga dura más que su horario: se atienden si el camión
         # llega antes de que abran (el tope de llegada pasa a ser la apertura).
         antes_de_abrir = [False] + [
@@ -2307,6 +2461,8 @@ def optimize():
             # Prioridad de zona por camión (None = sin) y la zona de cada nodo para ella.
             "vehicle_prioridad_base": vehicle_prioridad_base,
             "node_zona_prioridad": node_zona_prioridad,
+            "vehicle_grande_base": vehicle_grande_base,
+            "node_solo_grandes": node_solo_grandes,
             "antes_de_abrir": antes_de_abrir,
             "num_nodes": num_nodes,
             "base_num_vehicles": base_num_vehicles,
@@ -2343,6 +2499,12 @@ def optimize():
             diag.info("PRIORIDAD_DE_ZONA",
                       _resumen_de_prioridades(vehicle_prioridad_base) +
                       " Un camión con prioridad solo reparte en su zona; los demás pueden ayudar ahí si hace falta.")
+        if hay_solo_grandes:
+            _solo_grandes = sorted({_nombre_local(extended_locations[i], split_mapping.get(i, i))
+                                    for i in range(1, num_nodes) if node_solo_grandes[i]})
+            diag.info("CAMIONES_GRANDES",
+                      f"{_cuantos_camiones(sum(vehicle_grande_base))} grande(s) de {base_num_vehicles}. "
+                      f"Sólo aceptan camiones grandes: {', '.join(_solo_grandes[:10])}.")
 
         problemas = revisar_factibilidad(ctx, diag)
         ventanas_duras, ventanas_avisos = revisar_ventanas(ctx, diag)
@@ -2470,6 +2632,17 @@ def optimize():
                     for v in range(num_vehicles):
                         prioridad = vehicle_prioridad_base[vehicle_mapping[v]]
                         if prioridad is not None and prioridad != node_zona_prioridad[node_index]:
+                            routing.VehicleVar(node_idx).RemoveValue(v)
+
+            # ── Sólo camiones grandes (04-12-2026): un local que sólo los
+            #    acepta (sus partes y su retiro) no va en un camión que no lo es. ──
+            if hay_solo_grandes and "camion_grande" not in relajar:
+                for node_index in range(1, num_nodes):
+                    if not node_solo_grandes[node_index]:
+                        continue
+                    node_idx = manager.NodeToIndex(node_index)
+                    for v in range(num_vehicles):
+                        if not vehicle_grande_base[vehicle_mapping[v]]:
                             routing.VehicleVar(node_idx).RemoveValue(v)
 
             solver = routing.solver()

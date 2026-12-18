@@ -1347,6 +1347,27 @@ def _descarga_mas_larga_que_ventana(apertura, cierre, cl_gap, servicio):
     return int(round(servicio)) > largo
 
 
+def _por_que_llegar_antes_de_abrir(ref, apertura, cierre, cl_gap, minutos, que="descarga"):
+    """Por qué el camión tiene que llegar antes de que abra (ver la función de arriba).
+
+    La holgura de cierre es el margen ANTES del cierre en que la descarga ya
+    tiene que haber terminado, no una tolerancia después. Si es tan larga como
+    el horario se lo come entero, dure lo que dure la descarga, y entonces es
+    ella la que hay que nombrar: el 11-12-2026 la del Cencosud CD pasó de 35 a
+    200 min (atiende de 00:00 a 02:00) y el aviso culpaba a una descarga de
+    30 min (reclamo del 15-12).
+    """
+    horario = f"de {_fmt_hhmm(ref + apertura)} a {_fmt_hhmm(ref + cierre)}"
+    cl_gap = max(0, int(cl_gap or 0))
+    if cl_gap >= cierre - apertura:
+        return (f"su holgura de cierre ({cl_gap} min) es igual o más larga que su horario ({horario}) "
+                f"y no deja tiempo para la {que}")
+    if cl_gap:
+        return (f"la {que} ({int(round(minutos))} min) más la holgura de cierre ({cl_gap} min) "
+                f"no caben en su horario ({horario})")
+    return f"la {que} ({int(round(minutos))} min) dura más que su horario ({horario})"
+
+
 # ---------------------------------------------------------------------
 # Hora de salida de cada camión
 # ---------------------------------------------------------------------
@@ -1470,15 +1491,13 @@ def revisar_ventanas(ctx, diag):
                           f"antes de abrir ({_fmt_hhmm(ref + apertura)})."))
             continue
 
-        horario = (f"{_fmt_hhmm(ref + apertura)} a {_fmt_hhmm(ref + cierre - cl_gap)}"
-                   if apertura is not None and cierre is not None else "")
         if cierre is not None and tiempos_desde_deposito is not None:
             # La matriz ya está extendida: se indexa con el nodo, no con el local original.
             viaje = int(round(tiempos_desde_deposito[i]))
             llegada_mas_temprana = salida_min + viaje
             if antes_de_abrir[i]:
                 tope_llegada = apertura
-                exigencia = (f"y como la descarga ({servicio} min) dura más que su horario ({horario}), "
+                exigencia = (f"y como {_por_que_llegar_antes_de_abrir(ref, apertura, cierre, cl_gap, servicio)}, "
                              f"hay que llegar antes de que abra, a las {_fmt_hhmm(ref + apertura)}.")
             else:
                 tope_llegada = cierre - cl_gap - servicio
@@ -1494,9 +1513,8 @@ def revisar_ventanas(ctx, diag):
 
             if antes_de_abrir[i]:
                 diag.aviso("LLEGAR_ANTES_DE_ABRIR",
-                           f"{nombre}: la descarga ({servicio} min) dura más que su horario ({horario}): "
-                           f"el camión tiene que llegar antes de que abra y la descarga termina "
-                           f"después del cierre.")
+                           f"{nombre}: {_por_que_llegar_antes_de_abrir(ref, apertura, cierre, cl_gap, servicio)}, "
+                           f"así que el camión tiene que llegar antes de que abra ({_fmt_hhmm(ref + apertura)}).")
             margen = tope_llegada - llegada_mas_temprana
             if margen < 30:
                 avisos.append(f"{nombre}: quedan sólo {margen} min de margen para llegar "
@@ -1537,6 +1555,15 @@ RELAJACIONES = [
      "La regla de no mezclar la Región Metropolitana con otras zonas impide armar la ruta.",
      ["Permite mezclar zonas en los ajustes del algoritmo.",
       "O selecciona otro camión para que cada zona tenga el suyo."]),
+    # Solo se prueba si la ruta lleva Cencosud CD con Punto Azul o La Vega
+    # (17-12-2026). Antes iba sólo dentro de «grupos», que se prueba al final:
+    # soltar los horarios destrababa primero y el aviso culpaba a los horarios
+    # (o, con un local fuera, a la descarga del CD).
+    ("orden_cencosud", "ORDEN_CENCOSUD",
+     "La regla de que Punto Azul y La Vega vayan antes que Cencosud CD cuando comparten camión "
+     "impide armar la ruta: con estos horarios no alcanzan a ir antes.",
+     ["Lleva Punto Azul o La Vega en otro camión: así no tienen que ir antes del CD.",
+      "O revisa sus horarios en Ubicaciones: tienen que alcanzar a descargar y llegar al CD antes de su cierre."]),
     ("ventanas", "VENTANAS_HORARIAS",
      "Los horarios de atención de los locales hacen imposible la ruta.",
      ["Revisa los horarios de apertura y cierre de los locales de esta ruta.",
@@ -1571,6 +1598,154 @@ RELAJACIONES = [
      ["Selecciona un camión más para que cada grupo tenga el suyo.",
       "O arma rutas distintas para Walmart y Cencosud."]),
 ]
+
+# Cómo se nombra cada restricción al explicar un fallo y en el avance del
+# diagnóstico (17-12-2026): (nombre, plural), para «lo impide la regla…» o
+# «lo impiden los horarios…». Antes el avance mostraba la clave («probando sin
+# «ventanas»»).
+NOMBRE_DE_LA_RELAJACION = {
+    "dos_camiones": ("la regla de que un local reciba a lo más dos camiones", False),
+    "camion_chico": ("la regla de que algunos locales sólo aceptan camiones chicos", False),
+    "prioridad_zona": ("la prioridad de zona de los camiones", False),
+    "zonas": ("la regla de no mezclar zonas", False),
+    "orden_cencosud": ("la regla de que Punto Azul y La Vega vayan antes que Cencosud CD", False),
+    "ventanas": ("los horarios de atención de los locales", True),
+    "espera": ("los tiempos de descarga", True),
+    "horizonte": ("el máximo de horas de conducción por camión", False),
+    "paradas": ("el máximo de paradas por camión", False),
+    "palets": ("el límite de palets en suelo de los camiones", False),
+    "capacidad": ("el límite de kilos de los camiones", False),
+    "refrigeracion": ("la exigencia de camión refrigerado", False),
+    "grupos": ("la regla de que Walmart y Cencosud viajen separados", False),
+}
+
+
+def _nombre_de_la_relajacion(clave):
+    return NOMBRE_DE_LA_RELAJACION.get(clave, (f"la restricción «{clave}»", False))
+
+
+def _hay_orden_de_cencosud(ctx):
+    """¿La ruta lleva Cencosud CD y alguna entrega a Punto Azul o La Vega?"""
+    grupos = ctx.get("node_group") or []
+    locales = ctx.get("extended_locations") or []
+    return "CENCOSUD" in grupos and any(
+        g == "OTHER" and _acompana_a_cencosud(loc.get("identificador", ""))
+        for g, loc in zip(grupos, locales))
+
+
+def _sugerencias_de_la_causa(clave, sugerencias, ctx):
+    """Las sugerencias de la regla que bloquea, con los nombres de esta ruta:
+    si sólo va Punto Azul, «Lleva Punto Azul en otro camión», no «Punto Azul o
+    La Vega»."""
+    if clave != "orden_cencosud":
+        return list(sugerencias)
+    presentes = []
+    for g, loc in zip(ctx.get("node_group") or [], ctx.get("extended_locations") or []):
+        ident = (loc.get("identificador") or "").upper()
+        for tag in ACOMPANANTES_DE_CENCOSUD:
+            nombre = tag.title()
+            if g == "OTHER" and tag in ident and nombre not in presentes:
+                presentes.append(nombre)
+    if len(presentes) != 1:
+        return list(sugerencias)
+    quien = presentes[0]
+    return [f"Lleva {quien} en otro camión: así no tiene que ir antes del CD.",
+            f"O revisa el horario de {quien} en Ubicaciones: tiene que alcanzar a descargar y llegar "
+            f"al CD antes de su cierre."]
+
+
+def _relajaciones_aplicables(ctx):
+    """Las de RELAJACIONES que pueden cambiar algo en esta ruta: soltar una
+    regla que no se usa no destraba nada y sólo gasta tiempo."""
+    return [r for r in RELAJACIONES
+            if (r[0] != "zonas" or ctx.get("node_zona_clase") is not None)
+            and (r[0] != "prioridad_zona" or any(ctx.get("vehicle_prioridad_base") or []))
+            and (r[0] != "camion_chico" or any(ctx.get("node_solo_chicos") or []))
+            and (r[0] != "orden_cencosud" or _hay_orden_de_cencosud(ctx))
+            and (r[0] != "dos_camiones"
+                 or any(len(n) >= 3 for n in (ctx.get("partes_por_local") or {}).values()))]
+
+
+def _primera_relajacion_que_destraba(construir_modelo, ctx, diag, segundos):
+    """Suelta UNA restricción a la vez, en el orden de RELAJACIONES, y devuelve
+    la primera con la que sí hay ruta (su fila de RELAJACIONES), o None."""
+    relajaciones = _relajaciones_aplicables(ctx)
+    for n_prueba, relajacion in enumerate(relajaciones, start=1):
+        clave, codigo = relajacion[0], relajacion[1]
+        update_job_status(diag.job_id, "diagnosticando",
+                          f"Buscando la causa: probando sin {_nombre_de_la_relajacion(clave)[0]} "
+                          f"({n_prueba} de {len(relajaciones)})...",
+                          84 + int(12 * n_prueba / len(relajaciones)))
+        try:
+            modelo = construir_modelo(relajar=frozenset([clave]), silencioso=True)
+            sol = modelo["routing"].SolveWithParameters(_parametros_rapidos(segundos))
+        except Exception as e:
+            diag.aviso("DIAGNOSTICO_RELAJACION_FALLO", f"Prueba '{clave}' falló: {e}")
+            continue
+
+        if sol:
+            diag.error(f"BLOQUEA_{codigo}", f"Sin la restricción «{clave}» sí hay solución: es la que bloquea.")
+            return relajacion
+        diag.info(f"DIAGNOSTICO_{codigo}", f"Soltar «{clave}» tampoco alcanza.")
+    return None
+
+
+def _resumen_de_paradas(ctx):
+    """Las paradas como las vio el optimizador, para explicar un fallo (17-12-2026).
+
+    Va en `diagnostico` y la app lo pasa a TomatAI: con esto puede contestar
+    «¿y si salgo antes?» sin adivinar los horarios. Un local partido en varias
+    partes va una sola vez.
+    """
+    ref = ctx["reference_departure_minutes"]
+    antes = ctx.get("antes_de_abrir") or [False] * ctx["num_nodes"]
+    es_retiro = ctx.get("es_retiro") or [False] * ctx["num_nodes"]
+    tiempos = ctx["extended_time_matrix"] or []
+
+    def hora(m):
+        return _fmt_hhmm(ref + int(m)) if ref is not None and m is not None else None
+
+    paradas, vistos = [], set()
+    for i in range(1, ctx["num_nodes"]):
+        nombre = _nombre_local(ctx["extended_locations"][i], i)
+        tipo = "retiro" if es_retiro[i] else "entrega"
+        if (nombre, tipo) in vistos:
+            continue
+        vistos.add((nombre, tipo))
+        kg = sum(ctx["extended_demands"][j] for j in range(1, ctx["num_nodes"])
+                 if not es_retiro[j] and _nombre_local(ctx["extended_locations"][j], j) == nombre)
+        paradas.append({
+            "local": nombre,
+            "tipo": tipo,
+            "abre": hora(ctx["extended_opening"][i]),
+            "cierra": hora(ctx["extended_deadline"][i]),
+            "holgura_de_apertura_min": int(ctx["extended_opening_gap"][i] or 0),
+            "holgura_de_cierre_min": int(ctx["extended_closing_gap"][i] or 0),
+            "descarga_min": int(round(ctx["extended_wait"][i])),
+            "llega_antes_de_abrir": bool(antes[i]),
+            "viaje_desde_el_packing_min": int(round(tiempos[0][i])) if tiempos else None,
+            "kg": (None if es_retiro[i] else round(kg, 1)),
+        })
+    return {"salida": hora(0), "camiones": ctx["base_num_vehicles"], "paradas": paradas}
+
+
+def _viajes_cercanos(i, ctx, cuantos=6):
+    """Los minutos de viaje entre el local `i` y sus `cuantos` vecinos más cercanos, en los dos sentidos."""
+    tiempos = ctx["extended_time_matrix"] or []
+    if not tiempos:
+        return []
+    nombre_i = _nombre_local(ctx["extended_locations"][i], i)
+    otros = {}
+    for j in range(1, ctx["num_nodes"]):
+        nombre_j = _nombre_local(ctx["extended_locations"][j], j)
+        if nombre_j != nombre_i and nombre_j not in otros:
+            otros[nombre_j] = j
+    cercanos = sorted(otros.items(), key=lambda par: min(tiempos[i][par[1]], tiempos[par[1]][i]))[:cuantos]
+    viajes = []
+    for nombre_j, j in cercanos:
+        viajes.append({"desde": nombre_j, "hasta": nombre_i, "min": int(round(tiempos[j][i]))})
+        viajes.append({"desde": nombre_i, "hasta": nombre_j, "min": int(round(tiempos[i][j]))})
+    return viajes
 
 
 def _parametros_rapidos(segundos):
@@ -1613,9 +1788,9 @@ def _motivo_probable_del_descarte(i, ctx):
             tope = apertura if antes else cierre - cl_gap - servicio
             if salida_min + viaje > tope:
                 if antes:
-                    return (f"la descarga ({servicio} min) dura más que su horario, así que hay que llegar "
-                            f"antes de que abra ({_fmt_hhmm(ref + apertura)}), y el viaje desde el packing "
-                            f"toma {viaje} min: no se alcanza")
+                    return (f"{_por_que_llegar_antes_de_abrir(ref, apertura, cierre, cl_gap, servicio)}, así que "
+                            f"hay que llegar antes de que abra ({_fmt_hhmm(ref + apertura)}), y el viaje desde "
+                            f"el packing toma {viaje} min: no se alcanza")
                 return (f"cierra a las {_fmt_hhmm(ref + cierre)} y el viaje desde el packing "
                         f"toma {viaje} min: no se alcanza a llegar")
 
@@ -1632,8 +1807,9 @@ def _motivo_probable_del_descarte(i, ctx):
         return f"ocupa {_num(palet_i, 1)} palets y el camión con más espacio lleva {max_palets}"
 
     if antes and ref is not None:
-        return (f"la descarga ({servicio} min) dura más que su horario y el camión tiene que llegar "
-                f"antes de que abra ({_fmt_hhmm(ref + apertura)}): no calza con el resto de las paradas")
+        return (f"{_por_que_llegar_antes_de_abrir(ref, apertura, cierre, cl_gap, servicio)}, así que el camión "
+                f"tiene que llegar antes de que abra ({_fmt_hhmm(ref + apertura)}): no calza con el resto "
+                f"de las paradas")
 
     prioridades = ctx.get("vehicle_prioridad_base") or []
     if any(prioridades):
@@ -1741,9 +1917,9 @@ def _motivo_del_retiro_sin_planificar(i, ctx, rutas, camiones_libres):
     if not a_tiempo:
         primero = _fmt_hhmm(ref + min(c["llegada"] for c in candidatos))
         if antes:
-            return (f"la carga ({minutos} min) dura más que su horario, así que hay que llegar antes de que abra "
-                    f"({_fmt_hhmm(ref + tope)}), y el primer camión que puede pasar después de sus entregas "
-                    f"llega a las {primero}")
+            por_que = _por_que_llegar_antes_de_abrir(ref, apertura, cierre, tolerancia, minutos, que="carga")
+            return (f"{por_que}, así que hay que llegar antes de que abra ({_fmt_hhmm(ref + tope)}), y el "
+                    f"primer camión que puede pasar después de sus entregas llega a las {primero}")
         # La tolerancia del cierre se dice: sin ella, «12:00 − 30 min» no da
         # las 11:20 que exige (como en el motivo de una entrega).
         con_tolerancia = f" y {tolerancia} min de tolerancia" if tolerancia else ""
@@ -1826,60 +2002,24 @@ def diagnosticar_infactibilidad(construir_modelo, ctx, diag, segundos_por_intent
             fuera = []
 
         if fuera:
-            nombres = []
-            vistos = set()
-            for i in fuera:
-                nombre = _nombre_local(ctx["extended_locations"][i], i)
-                if nombre in vistos:
-                    continue
-                vistos.add(nombre)
-                nombres.append(f"{nombre}: {_motivo_probable_del_descarte(i, ctx)}.")
-            diag.error("LOCALES_IMPOSIBLES",
-                       f"{len(vistos)} local(es) no se pueden atender con esta configuración.")
-            return ErrorOptimizacion(
-                "LOCALES_IMPOSIBLES",
-                (f"No se puede armar la ruta porque {len(vistos)} "
-                 f"{'local queda' if len(vistos) == 1 else 'locales quedan'} fuera de alcance."),
-                detalle=nombres,
-                sugerencias=[
-                    "Saca esos locales de la ruta y vuelve a optimizar.",
-                    "O corrige lo que los deja fuera (horario, camión, cantidades) y reintenta.",
-                ],
-                datos={"locales_sin_solucion": nombres},
-            )
+            return _error_de_locales_fuera(fuera, construir_modelo, ctx, diag, segundos_por_intento)
 
     # ── Paso 2: soltar una restricción a la vez ───────────────────────────
-    # «zonas» solo si se pidió no mezclarlas: si no, soltarla no cambia nada.
-    relajaciones = [r for r in RELAJACIONES
-                    if (r[0] != "zonas" or ctx.get("node_zona_clase") is not None)
-                    and (r[0] != "prioridad_zona" or any(ctx.get("vehicle_prioridad_base") or []))
-                    and (r[0] != "camion_chico" or any(ctx.get("node_solo_chicos") or []))
-                    and (r[0] != "dos_camiones"
-                         or any(len(n) >= 3 for n in (ctx.get("partes_por_local") or {}).values()))]
-    for n_prueba, (clave, codigo, mensaje, sugerencias) in enumerate(relajaciones, start=1):
-        update_job_status(diag.job_id, "diagnosticando",
-                          f"Buscando la causa: probando sin «{clave}» ({n_prueba} de {len(relajaciones)})...",
-                          84 + int(12 * n_prueba / len(relajaciones)))
-        try:
-            modelo = construir_modelo(relajar=frozenset([clave]), silencioso=True)
-            sol = modelo["routing"].SolveWithParameters(_parametros_rapidos(segundos_por_intento))
-        except Exception as e:
-            diag.aviso("DIAGNOSTICO_RELAJACION_FALLO", f"Prueba '{clave}' falló: {e}")
-            continue
-
-        if sol:
-            diag.error(f"BLOQUEA_{codigo}", f"Sin la restricción «{clave}» sí hay solución: es la que bloquea.")
-            return ErrorOptimizacion(
-                codigo,
-                mensaje,
-                detalle=[
-                    "Se probó a armar la ruta ignorando esa restricción y ahí sí hubo solución, "
-                    "así que es la que está impidiendo el cálculo.",
-                ],
-                sugerencias=sugerencias,
-                datos={"restriccion_que_bloquea": clave},
-            )
-        diag.info(f"DIAGNOSTICO_{codigo}", f"Soltar «{clave}» tampoco alcanza.")
+    # Sólo las que se usan en esta ruta (_relajaciones_aplicables).
+    causa = _primera_relajacion_que_destraba(construir_modelo, ctx, diag, segundos_por_intento)
+    if causa:
+        clave, codigo, mensaje, sugerencias = causa
+        return ErrorOptimizacion(
+            codigo,
+            mensaje,
+            detalle=[
+                "Se probó a armar la ruta ignorando esa restricción y ahí sí hubo solución, "
+                "así que es la que está impidiendo el cálculo.",
+            ],
+            sugerencias=_sugerencias_de_la_causa(clave, sugerencias, ctx),
+            datos={"restriccion_que_bloquea": clave, "causa": _nombre_de_la_relajacion(clave)[0],
+                   "ruta": _ruta_para_explicar(ctx)},
+        )
 
     # ── Paso 3: ninguna restricción por sí sola lo explica ────────────────
     # Si además se acabó el tiempo, el diagnóstico honesto es "es grande", no
@@ -1900,7 +2040,7 @@ def diagnosticar_infactibilidad(construir_modelo, ctx, diag, segundos_por_intent
                 "Sube el 'Tiempo de cálculo' en los ajustes del algoritmo.",
                 "O divide la carga en dos optimizaciones con menos locales.",
             ],
-            datos={"solver_status": int(estado_solver)},
+            datos={"solver_status": int(estado_solver), "ruta": _ruta_para_explicar(ctx)},
         )
 
     return ErrorOptimizacion(
@@ -1920,6 +2060,87 @@ def diagnosticar_infactibilidad(construir_modelo, ctx, diag, segundos_por_intent
             "Agrega camiones o sube el tiempo de cálculo.",
             "Revisa los horarios de los locales más restrictivos.",
         ],
+        datos={"ruta": _ruta_para_explicar(ctx)},
+    )
+
+
+def _ruta_para_explicar(ctx):
+    """_resumen_de_paradas sin riesgo: explicar un fallo nunca debe romper el aviso."""
+    try:
+        return _resumen_de_paradas(ctx)
+    except Exception as e:
+        print(f"⚠️ No se pudo resumir la ruta para el diagnóstico: {type(e).__name__}: {e}", flush=True)
+        return None
+
+
+def _error_de_locales_fuera(fuera, construir_modelo, ctx, diag, segundos):
+    """LOCALES_IMPOSIBLES: qué locales quedan fuera y, desde el 17-12-2026,
+    también QUÉ regla los deja fuera.
+
+    El motivo de cada local se adivina mirando sólo ese local. Con Punto Azul
+    obligado a ir antes del Cencosud CD, eso culpaba a la descarga del CD
+    (reclamo del 15-12). Por eso además se suelta una regla a la vez, como
+    cuando no queda fuera un local concreto: la primera con la que sí hay ruta
+    es la causa, y va en el mensaje.
+    """
+    nombres, vistos, indices = [], set(), []
+    for i in fuera:
+        nombre = _nombre_local(ctx["extended_locations"][i], i)
+        if nombre in vistos:
+            continue
+        vistos.add(nombre)
+        indices.append(i)
+        nombres.append(f"{nombre}: {_motivo_probable_del_descarte(i, ctx)}.")
+    n = len(vistos)
+    diag.error("LOCALES_IMPOSIBLES", f"{n} local(es) no se pueden atender con esta configuración.")
+
+    # Una holgura de cierre que se come el horario entero casi siempre es un
+    # dato mal puesto: la ayuda de Ubicaciones la explicaba al revés (15-12).
+    antes = ctx.get("antes_de_abrir") or [False] * ctx["num_nodes"]
+    revisar_holgura = []
+    for i in indices:
+        apertura, cierre = ctx["extended_opening"][i], ctx["extended_deadline"][i]
+        cl_gap = max(0, int(ctx["extended_closing_gap"][i] or 0))
+        if antes[i] and apertura is not None and cierre is not None and cl_gap >= cierre - apertura:
+            revisar_holgura.append(
+                f"Revisa la «Holgura de cierre» de {_nombre_local(ctx['extended_locations'][i], i)} en "
+                f"Ubicaciones: son los minutos ANTES del cierre en que la descarga ya tiene que haber "
+                f"terminado, y con {cl_gap} min no le queda horario.")
+
+    try:
+        viajes = [v for i in indices for v in _viajes_cercanos(i, ctx)]
+    except Exception as e:
+        print(f"⚠️ No se pudieron calcular los viajes para el diagnóstico: {e}", flush=True)
+        viajes = []
+    datos = {"locales_sin_solucion": nombres, "viajes": viajes, "ruta": _ruta_para_explicar(ctx)}
+
+    fuera_de_alcance = f"{n} {'local queda' if n == 1 else 'locales quedan'} fuera de alcance"
+    sacarlos = f"saca {'ese local' if n == 1 else 'esos locales'} de la ruta y vuelve a optimizar."
+
+    causa = _primera_relajacion_que_destraba(construir_modelo, ctx, diag, segundos)
+    if causa:
+        clave, codigo, _mensaje, sugerencias_de_la_causa = causa
+        nombre, plural = _nombre_de_la_relajacion(clave)
+        datos.update(restriccion_que_bloquea=clave, codigo_de_la_causa=codigo, causa=nombre)
+        return ErrorOptimizacion(
+            "LOCALES_IMPOSIBLES",
+            (f"No se puede armar la ruta porque {fuera_de_alcance}: "
+             f"{'lo impiden' if plural else 'lo impide'} {nombre}."),
+            detalle=nombres + [f"Se probó armar la ruta sin {nombre}, con todo lo demás igual, y ahí sí sale."],
+            sugerencias=(_sugerencias_de_la_causa(clave, sugerencias_de_la_causa, ctx)
+                         + revisar_holgura + [f"O {sacarlos}"]),
+            datos=datos,
+        )
+
+    return ErrorOptimizacion(
+        "LOCALES_IMPOSIBLES",
+        f"No se puede armar la ruta porque {fuera_de_alcance}.",
+        detalle=nombres,
+        sugerencias=revisar_holgura + [
+            sacarlos[0].upper() + sacarlos[1:],
+            "O corrige lo que los deja fuera (horario, camión, cantidades) y reintenta.",
+        ],
+        datos=datos,
     )
 
 
@@ -2565,7 +2786,9 @@ def optimize():
         #
         #   relajar: conjunto de restricciones a desactivar. Valores posibles:
         #     "ventanas" · "horizonte" · "paradas" · "palets" · "capacidad"
-        #     "refrigeracion" · "grupos" · "espera"
+        #     "refrigeracion" · "grupos" · "espera" · "orden_cencosud" (sólo el
+        #     orden de Punto Azul / La Vega antes del CD; "grupos" también lo suelta)
+        #     · "zonas" · "prioridad_zona" · "camion_chico" · "dos_camiones"
         #   permitir_descartes: agrega disyunciones para que el solver pueda
         #     DEJAR FUERA locales (con penalización). Sirve para identificar
         #     exactamente qué locales son los imposibles.
@@ -2703,7 +2926,9 @@ def optimize():
             # dura (antes La Vega después del CD solo costaba una multa, y
             # `enforce_lv_first_hard`, que nadie mandaba, exigía que La Vega
             # fuera la PRIMERA parada de todo vehículo de Cencosud).
-            if "grupos" not in relajar:
+            # Se suelta sola con "orden_cencosud" (17-12-2026): así el
+            # diagnóstico puede decir que es ESTA regla la que bloquea.
+            if "grupos" not in relajar and "orden_cencosud" not in relajar:
                 acompanantes_idx = [manager.NodeToIndex(i) for i in range(1, num_nodes)
                                     if acompana_a_cencosud[i]]
                 for c in range(1, num_nodes):

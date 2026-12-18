@@ -201,5 +201,11 @@ def test_si_el_chico_no_alcanza_a_llegar_el_motivo_lo_dice(payload):
     flota(payload, 1000, 4, ("04:00", "06:40"))
     http, r = optimizar(grandes(solo_chicos(payload, TOTTUS), True, False))
     assert http == 400 and r["error_code"] == "LOCALES_IMPOSIBLES"
+    # Desde el 17-12-2026 además se prueba qué regla lo deja fuera (test_diagnostico.py).
+    assert r["error"] == ("No se puede armar la ruta porque 1 local queda fuera de alcance: lo impide la regla "
+                          "de que algunos locales sólo aceptan camiones chicos.")
     assert r["detalle"] == ["TOTTUS CD (ID 70): sólo acepta camiones chicos y solo 1 de los 2 camiones lo son: "
-                            "no encaja dentro de sus tiempos."]
+                            "no encaja dentro de sus tiempos.",
+                            "Se probó armar la ruta sin la regla de que algunos locales sólo aceptan camiones "
+                            "chicos, con todo lo demás igual, y ahí sí sale."]
+    assert r["diagnostico"]["restriccion_que_bloquea"] == "camion_chico"

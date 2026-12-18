@@ -273,11 +273,33 @@ Tres capas, de la más barata a la más cara:
 3. **`diagnosticar_infactibilidad`** — sólo si el solver no encontró nada:
    - Primero rearma el modelo **con disyunciones** (se pueden dejar locales fuera
      pagando una multa). Los que quedan fuera son los imposibles, y de cada uno
-     se explica por qué.
-   - Si quedan fuera *todos*, la causa es global: se rearma el modelo **soltando
-     una restricción a la vez** (ventanas, esperas, horizonte, paradas, palets,
-     capacidad, refrigeración, grupos). La primera que hace aparecer una solución
-     es la que bloqueaba.
+     se explica por qué (`_motivo_probable_del_descarte`, que mira sólo ese local).
+   - Después rearma el modelo **soltando una restricción a la vez**, en el orden
+     de `RELAJACIONES` y sólo las que se usan en esta ruta
+     (`_relajaciones_aplicables`): las reglas puntuales primero (dos camiones,
+     camiones chicos, prioridad de zona, zonas, el orden de Cencosud) y después
+     horarios, esperas, horizonte, paradas, palets, capacidad, refrigeración y
+     grupos. La primera que hace aparecer una solución es la que bloqueaba.
+   - Desde el 17-12-2026 esa prueba se hace **también cuando quedan fuera locales
+     concretos**: el error sigue siendo `LOCALES_IMPOSIBLES`, pero el mensaje dice
+     la regla («…fuera de alcance: lo impide la regla de que Punto Azul y La Vega
+     vayan antes que Cencosud CD»), el detalle agrega «Se probó armar la ruta sin
+     … y ahí sí sale» y las sugerencias son las de esa regla. Antes el motivo se
+     adivinaba mirando sólo el local, y con Punto Azul antes del CD culpaba a la
+     descarga del CD (reclamo del 15-12).
+   - `diagnostico` (los `datos` del error) trae, para explicar el fallo
+     (TomatAI en la pantalla del cálculo): `restriccion_que_bloquea`, `causa`
+     (su nombre en palabras), `codigo_de_la_causa`, `locales_sin_solucion`, `viajes` (minutos entre cada
+     local fuera y sus vecinos más cercanos) y `ruta` (la salida y cada parada
+     como la vio el optimizador: horario, holguras, descarga, si llega antes de
+     que abra, el viaje desde el packing y los kilos).
+
+**La holgura de cierre** es el margen ANTES del cierre en que la descarga ya
+tiene que haber terminado (cierre efectivo = cierre − holgura − descarga). Si es
+tan larga como el horario, se lo come entero: el local sólo se atiende llegando
+antes de que abra, y los avisos lo dicen así («su holgura de cierre (200 min)
+es igual o más larga que su horario (de 00:00 a 02:00)…»,
+`_por_que_llegar_antes_de_abrir`) en vez de culpar a la descarga.
 
 Además, si el solver se quedó sin tiempo (`ROUTING_FAIL_TIMEOUT`) se dice eso y
 no "es imposible": son problemas distintos con soluciones opuestas.
@@ -295,7 +317,8 @@ no "es imposible": son problemas distintos con soluciones opuestas.
 `NO_CABE_EN_UN_CAMION` · `NO_CABE_EN_DOS_CAMIONES` · `MAXIMO_DOS_CAMIONES_POR_LOCAL`
 (el diagnóstico: soltar «a lo más dos camiones» haría aparecer una ruta) ·
 `SIN_CAMION_CHICO` · `CAPACIDAD_CHICOS_INSUFICIENTE` · `CHICOS_INSUFICIENTES_POR_GRUPO` ·
-`SOLO_CAMIONES_CHICOS` (el diagnóstico)
+`SOLO_CAMIONES_CHICOS` (el diagnóstico) · `ORDEN_CENCOSUD` (el diagnóstico: soltar sólo el orden
+de Punto Azul y La Vega antes del CD haría aparecer una ruta)
 
 Avisos (la ruta sale igual): `RETIROS_EXCEDEN_LA_FLOTA` (los retiros juntos
 pasan de la flota: alguno va a quedar fuera) y `RETIRO_SIN_PLANIFICAR`.
@@ -358,6 +381,14 @@ refrigerado; la carga de esos locales en los chicos; un chico por grupo; un
 local en dos camiones chicos; no cabe en el chico de más capacidad (y sin la
 marca va en el grande); el retiro en un local de chicos; y el motivo cuando el
 chico no alcanza a llegar.
+
+`tests/test_diagnostico.py` (12 pruebas): el caso del 15-12 (Cencosud CD con
+holgura de cierre 200 y Punto Azul en un camión) dice que lo impide el orden de
+Cencosud, nombra la holgura y no culpa a la descarga; con la holgura en 35 sigue
+bloqueando el orden; el diagnóstico trae la ruta y los viajes; sólo el CD sale
+llegando antes de que abra; Punto Azul que alcanza a ir antes cumple la regla;
+con Punto Azul y La Vega la sugerencia nombra a los dos; y las piezas (el texto
+de la holgura, cuándo se prueba el orden, un retiro en Punto Azul).
 
 ## Puntos críticos y plan de mejora
 
